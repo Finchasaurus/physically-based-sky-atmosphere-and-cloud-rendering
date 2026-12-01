@@ -46,8 +46,8 @@ int main() {
     ShaderManager shader_manager;
 
     shader_manager.add("atmosphere", {
-                           .vertex = "shaders/atmosphere/atmosphere.vert",
-                           .fragment = "shaders/atmosphere/atmosphere.frag",
+                           .vertex = SHADER_DIR "atmosphere/atmosphere.vert",
+                           .fragment = SHADER_DIR "atmosphere/atmosphere.frag",
                        });
 
     shader_manager.init_all();
