@@ -73,4 +73,10 @@ target_link_libraries(${PROJECT_NAME} PRIVATE
         slang::slang
 )
 
+add_custom_command(TARGET clouds POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${slang_sdk_SOURCE_DIR}/bin/slang.dll"
+        "$<TARGET_FILE_DIR:clouds>"
+)
+
 target_compile_definitions(${PROJECT_NAME} PRIVATE SHADER_DIR="${CMAKE_SOURCE_DIR}/shaders/")
