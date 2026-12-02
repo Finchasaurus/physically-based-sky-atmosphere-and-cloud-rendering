@@ -19,6 +19,8 @@ struct ShaderConfig {
     std::string geometry;
     std::string tess_control;
     std::string tess_eval;
+    // Compute-only program: set just this one and leave the others empty
+    std::string compute;
 };
 
 class Shader {
@@ -52,14 +54,18 @@ private:
         std::filesystem::file_time_type time;
     };
 
-    FileTime vertex_time;
-    FileTime fragment_time;
+    std::vector<FileTime> deps;
 
-    static GLuint compile_shader(GLenum type, const std::string &source);
+    static GLuint compile_shader(GLenum type, const std::string &path, std::vector<FileTime> &deps);
 
-    static GLuint link_program(const ShaderConfig &config);
+    static GLuint link_program(const ShaderConfig &config, std::vector<FileTime> &deps);
 
-    void update_file_times();
+    static bool read_source(
+        const std::filesystem::path &path,
+        std::string &out,
+        std::vector<FileTime> &deps,
+        int depth
+    );
 
     [[nodiscard]] bool files_changed() const;
 };

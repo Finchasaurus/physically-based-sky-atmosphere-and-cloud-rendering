@@ -16,8 +16,7 @@ Shader::~Shader() {
 Shader::Shader(Shader &&other) noexcept
     : program(std::exchange(other.program, 0)),
       config(std::move(other.config)),
-      vertex_time(std::move(other.vertex_time)),
-      fragment_time(std::move(other.fragment_time)) {
+      deps(std::move(other.deps)) {
 }
 
 Shader &Shader::operator=(Shader &&other) noexcept {
@@ -28,29 +27,87 @@ Shader &Shader::operator=(Shader &&other) noexcept {
 
         program = std::exchange(other.program, 0);
         config = std::move(other.config);
-
-        vertex_time = std::move(other.vertex_time);
-        fragment_time = std::move(other.fragment_time);
+        deps = std::move(other.deps);
     }
 
     return *this;
 }
 
-GLuint Shader::compile_shader(GLenum type, const std::string &path) {
+bool Shader::read_source(
+    const std::filesystem::path &path,
+    std::string &out,
+    std::vector<FileTime> &deps,
+    const int depth
+) {
+    if (depth > 16) {
+        std::cerr << "#include nesting too deep (cycle?) at: " << path.string() << std::endl;
+        return false;
+    }
+
+    // Register the file before opening it, so a file that doesn't exist yet is still watched and triggers a reload once it appears.
+    const int index = static_cast<int>(deps.size());
+    std::error_code ec;
+    const auto time = std::filesystem::last_write_time(path, ec);
+    deps.push_back({path.string(), ec ? std::filesystem::file_time_type::min() : time});
+
     std::ifstream file(path);
 
     if (!file) {
-        std::cerr << "Failed to open shader: " << path << std::endl;
+        std::cerr << "Failed to open shader: " << path.string() << std::endl;
+        return false;
+    }
+
+    std::string line;
+    int line_no = 0;
+
+    while (std::getline(file, line)) {
+        ++line_no;
+
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+
+        const auto first = line.find_first_not_of(" \t");
+
+        if (first != std::string::npos && line.compare(first, 8, "#include") == 0) {
+            const auto q0 = line.find('"', first);
+            const auto q1 = q0 == std::string::npos ? q0 : line.find('"', q0 + 1);
+
+            if (q1 == std::string::npos) {
+                std::cerr << path.string() << "(" << line_no << "): malformed #include: " << line << std::endl;
+                return false;
+            }
+
+            const std::filesystem::path include_path = path.parent_path() / line.substr(q0 + 1, q1 - q0 - 1);
+
+            // Included file's index is whatever deps.size() is right now.
+            out += "#line 1 " + std::to_string(deps.size()) + "\n";
+
+            if (!read_source(include_path, out, deps, depth + 1)) {
+                return false;
+            }
+
+            // Resume the parent: its next line is line_no + 1.
+            out += "#line " + std::to_string(line_no + 1) + " " + std::to_string(index) + "\n";
+        } else {
+            out += line;
+            out += '\n';
+        }
+    }
+
+    return true;
+}
+
+GLuint Shader::compile_shader(const GLenum type, const std::string &path, std::vector<FileTime> &deps) {
+    std::string source;
+
+    if (!read_source(path, source, deps, 0)) {
         return 0;
     }
 
-    std::stringstream buff;
-    buff << file.rdbuf();
-
-    const std::string source = buff.str();
     const char *source_ptr = source.c_str();
 
-    GLuint shader = glCreateShader(type);
+    const GLuint shader = glCreateShader(type);
 
     glShaderSource(shader, 1, &source_ptr, nullptr);
     glCompileShader(shader);
@@ -67,6 +124,12 @@ GLuint Shader::compile_shader(GLenum type, const std::string &path) {
         glGetShaderInfoLog(shader, len, nullptr, log.data());
 
         std::cerr << "Shader compilation failed: " << path << "\n" << log << std::endl;
+        std::cerr << "Source file indices (the number before the parenthesis in the log):\n";
+
+        for (std::size_t i = 0; i < deps.size(); ++i) {
+            std::cerr << "  " << i << " = " << deps[i].path << "\n";
+        }
+        std::cerr << std::flush;
 
         glDeleteShader(shader);
         return 0;
@@ -75,15 +138,15 @@ GLuint Shader::compile_shader(GLenum type, const std::string &path) {
     return shader;
 }
 
-GLuint Shader::link_program(const ShaderConfig &config) {
+GLuint Shader::link_program(const ShaderConfig &config, std::vector<FileTime> &deps) {
     std::vector<GLuint> shaders;
 
-    auto compile = [&](GLenum type, const std::string &source) {
+    auto compile = [&](const GLenum type, const std::string &source) {
         if (source.empty()) {
             return true;
         }
 
-        const GLuint shader = compile_shader(type, source);
+        const GLuint shader = compile_shader(type, source, deps);
 
         if (shader == 0) {
             return false;
@@ -93,7 +156,15 @@ GLuint Shader::link_program(const ShaderConfig &config) {
         return true;
     };
 
-    if (!compile(GL_VERTEX_SHADER, config.vertex) || !compile(GL_FRAGMENT_SHADER, config.fragment)) {
+    bool ok;
+
+    if (!config.compute.empty()) {
+        ok = compile(GL_COMPUTE_SHADER, config.compute);
+    } else {
+        ok = compile(GL_VERTEX_SHADER, config.vertex) && compile(GL_FRAGMENT_SHADER, config.fragment);
+    }
+
+    if (!ok) {
         for (const GLuint shader: shaders) {
             glDeleteShader(shader);
         }
@@ -133,54 +204,37 @@ GLuint Shader::link_program(const ShaderConfig &config) {
     return program;
 }
 
-void Shader::update_file_times() {
-    auto update = [](const std::string &path, FileTime &file) {
-        file.path = path;
-
-        if (!path.empty()) {
-            file.time = std::filesystem::last_write_time(path);
-        }
-    };
-
-    update(config.vertex, vertex_time);
-    update(config.fragment, fragment_time);
-}
-
 bool Shader::files_changed() const {
-    auto changed = [](const FileTime &file) {
-        if (file.path.empty()) {
-            return false;
-        }
-
+    for (const auto &[path, time]: deps) {
         std::error_code ec;
 
-        const auto current = std::filesystem::last_write_time(file.path, ec);
+        const auto current = std::filesystem::last_write_time(path, ec);
 
-        return ec || current != file.time;
-    };
+        if (ec) {
+            if (time != std::filesystem::file_time_type::min()) return true;
+        } else if (current != time) {
+            return true;
+        }
+    }
 
-    return changed(vertex_time) || changed(fragment_time);
+    return false;
 }
 
 bool Shader::load() {
-    const GLuint new_program = link_program(config);
+    std::vector<FileTime> new_deps;
+    const GLuint new_program = link_program(config, new_deps);
+
+    deps = std::move(new_deps);
 
     if (new_program == 0) {
         return false;
     }
 
-    // Only replace the existing program after successful linking.
     const GLuint old_program = program;
     program = new_program;
 
     if (old_program != 0) {
         glDeleteProgram(old_program);
-    }
-
-    try {
-        update_file_times();
-    } catch (const std::filesystem::filesystem_error &e) {
-        std::cerr << "Failed to update shader timestamps: " << e.what() << std::endl;
     }
 
     return true;
@@ -218,8 +272,7 @@ const Shader &ShaderManager::get(const std::string &name) const {
 void ShaderManager::init_all() {
     for (auto &[name, shader]: shaders) {
         if (!shader.load()) {
-            std::cerr << "Failed to load shader: "
-                    << name << std::endl;
+            std::cerr << "Failed to load shader: " << name << std::endl;
         }
     }
 }
