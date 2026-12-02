@@ -42,6 +42,19 @@ target_include_directories(glad PUBLIC
         extern/glad/include
 )
 
+# Slang SDK
+FetchContent_Declare(
+        slang_sdk
+        URL https://github.com/shader-slang/slang/releases/download/v2026.23/slang-2026.23-windows-x86_64.zip
+)
+
+FetchContent_MakeAvailable(slang_sdk)
+
+find_package(slang CONFIG REQUIRED
+        PATHS "${slang_sdk_SOURCE_DIR}/cmake"
+        NO_DEFAULT_PATH
+)
+
 # Project sources
 file(GLOB_RECURSE SRC_FILES CONFIGURE_DEPENDS
         src/*.cpp
@@ -57,6 +70,7 @@ target_link_libraries(${PROJECT_NAME} PRIVATE
         glfw
         glad
         glm::glm
+        slang::slang
 )
 
 target_compile_definitions(${PROJECT_NAME} PRIVATE SHADER_DIR="${CMAKE_SOURCE_DIR}/shaders/")
