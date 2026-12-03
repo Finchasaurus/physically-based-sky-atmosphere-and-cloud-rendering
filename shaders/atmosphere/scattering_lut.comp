@@ -1,0 +1,64 @@
+#version 460 core
+#include "atmosphere_common.glsl"
+
+layout (local_size_x = 8, local_size_y = 8, local_size_z = 4) in;
+
+layout (rgba16f, binding = 0) uniform writeonly image3D uOutRay;
+layout (rgba16f, binding = 1) uniform writeonly image3D uOutMie;
+
+layout (binding = 0) uniform sampler2D uTransmittanceLut;
+
+const int STEPS = 64;
+
+vec3 sunTransmittance(vec3 q, vec3 sunDir) {
+    if (raySphere(q, sunDir, R_EARTH).x > 0.0) return vec3(0.0);   // planet blocks the sun
+
+    float r = length(q);
+    float cosS = dot(q / r, sunDir);
+    vec2 uv = transmittanceUv(r - R_EARTH, cosS, vec2(textureSize(uTransmittanceLut, 0)));
+
+    return textureLod(uTransmittanceLut, uv, 0.0).rgb;
+}
+
+void main() {
+    ivec3 size = imageSize(uOutRay);
+    ivec3 id = ivec3(gl_GlobalInvocationID);
+    if (any(greaterThanEqual(id, size))) return;
+
+    vec3 uvw = (vec3(id) + 0.5) / vec3(size);
+    float h, cosV, cosS;
+
+    scatteringFromUvw(uvw, vec3(size), h, cosV, cosS);
+
+    vec3 p = vec3(0.0, R_EARTH + h, 0.0);
+    vec3 v = vec3(sqrt(max(1.0 - cosV * cosV, 0.0)), cosV, 0.0);
+    vec3 s = vec3(sqrt(max(1.0 - cosS * cosS, 0.0)), cosS, 0.0);
+
+    float tEnd = max(raySphere(p, v, R_ATMOS).y, 0.0);
+    vec2 earth = raySphere(p, v, R_EARTH);
+    if (earth.x > 0.0) tEnd = min(tEnd, earth.x);   // rays below the horizon stop at the ground
+
+    float ds = tEnd / float(STEPS);
+    vec3 Lray = vec3(0.0);
+    vec3 Lmie = vec3(0.0);
+    vec3 T = vec3(1.0);
+
+    for (int i = 0; i < STEPS; ++i) {
+        vec3 q = p + v * ((float(i) + 0.5) * ds);
+        vec3 sigmaT, scatRay; float scatMie;
+        sampleMedium(length(q) - R_EARTH, sigmaT, scatRay, scatMie);
+
+        vec3 sunT = sunTransmittance(q, s);
+        vec3 stepT = exp(-sigmaT * ds);
+        vec3 invT = 1.0 / max(sigmaT, vec3(1e-7));
+
+        vec3 sRay = scatRay * sunT;
+        vec3 sMie = vec3(scatMie) * sunT;
+        Lray += T * (sRay - sRay * stepT) * invT;
+        Lmie += T * (sMie - sMie * stepT) * invT;
+        T *= stepT;
+    }
+
+    imageStore(uOutRay, id, vec4(Lray, 1.0));
+    imageStore(uOutMie, id, vec4(Lmie, 1.0));
+}
