@@ -15,6 +15,7 @@ layout (binding = 2) uniform sampler3D uScatteringMie;
 
 #include "atmosphere_common.glsl"
 
+const float SUN_ANGULAR_RADIUS = 0.0046 * 9.0; // radians
 const vec3 SUN_ILLUMINANCE = vec3(20.0);
 const float MIE_G = 0.8;
 const vec3 GROUND_ALBEDO = vec3(0.1, 0.2, 0.1);
@@ -61,9 +62,11 @@ void main() {
         vec3 Tcg = min(transmittanceToTop(0.0, dot(n, -rd)) / max(transmittanceToTop(h, -rd.y), vec3(1e-6)), vec3(1.0));
         float ndl = max(dot(n, uSunDir), 0.0);
         L += Tcg * GROUND_ALBEDO / PI * SUN_ILLUMINANCE * transmittanceToTop(0.0, dot(n, uSunDir)) * ndl;
-    } else if (cosTheta > cos(0.0046)) {
-        // sun disk, ~0.53 deg wide
+    } else if (cosTheta > cos(SUN_ANGULAR_RADIUS)) {
         L += transmittanceToTop(h, rd.y) * SUN_ILLUMINANCE * 200.0;
+    } else {
+        float edge = smoothstep(cos(SUN_ANGULAR_RADIUS), cos(SUN_ANGULAR_RADIUS * 0.9), cosTheta);
+        L += edge * transmittanceToTop(h, rd.y) * SUN_ILLUMINANCE * 200.0;
     }
 
     vec3 c = 1.0 - exp(-L * 0.6);
