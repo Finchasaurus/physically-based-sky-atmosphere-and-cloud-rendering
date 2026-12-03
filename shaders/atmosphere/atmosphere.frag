@@ -63,14 +63,12 @@ void main() {
         float ndl = max(dot(n, uSunDir), 0.0);
         L += Tcg * GROUND_ALBEDO / PI * SUN_ILLUMINANCE * transmittanceToTop(0.0, dot(n, uSunDir)) * ndl;
     } else if (cosTheta > cos(SUN_ANGULAR_RADIUS)) {
-        L += transmittanceToTop(h, rd.y) * SUN_ILLUMINANCE * 200.0;
-    } else {
-        float edge = smoothstep(cos(SUN_ANGULAR_RADIUS), cos(SUN_ANGULAR_RADIUS * 0.9), cosTheta);
+        float edge = smoothstep(cos(SUN_ANGULAR_RADIUS), cos(SUN_ANGULAR_RADIUS * 0.8), cosTheta);
         L += edge * transmittanceToTop(h, rd.y) * SUN_ILLUMINANCE * 200.0;
     }
 
     vec3 c = 1.0 - exp(-L * 0.6);
     c = pow(c, vec3(1.0 / 2.2));
-    
+
     fragColor = vec4(c, 1.0);
 }
