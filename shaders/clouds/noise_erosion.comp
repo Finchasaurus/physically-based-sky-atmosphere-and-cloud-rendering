@@ -1,0 +1,21 @@
+#version 460 core
+#include "noise_common.glsl"
+
+// "noiseH": the high-frequency erosion noise, multiple octaves of Worley (paper section 5.4).
+// Small on purpose: it is sampled at a much higher world frequency than the shape noise.
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+layout(r16f, binding = 0) uniform writeonly image3D uOut;
+
+void main() {
+    ivec3 size = imageSize(uOut);
+    ivec3 id = ivec3(gl_GlobalInvocationID);
+    if (any(greaterThanEqual(id, size))) return;
+
+    vec3 p = (vec3(id) + 0.5) / vec3(size);
+
+    float erosion = 0.625 * worleyInv(p, 4, 400u)
+                  + 0.250 * worleyInv(p, 8, 401u)
+                  + 0.125 * worleyInv(p, 16, 402u);
+
+    imageStore(uOut, id, vec4(erosion, 0.0, 0.0, 1.0));
+}

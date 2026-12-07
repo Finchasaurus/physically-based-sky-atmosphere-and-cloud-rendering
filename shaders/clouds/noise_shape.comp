@@ -1,0 +1,39 @@
+#version 460 core
+#include "noise_common.glsl"
+
+// "noiseL": the low-frequency base shape (paper section 5.4), baked into ONE channel.
+// Dispatch: size/4 in every axis.
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+layout(r16f, binding = 0) uniform writeonly image3D uOut;
+
+// The Perlin-Worley recipe produces values clustered in ~0.65..0.96 (measured 2nd/98th
+// percentiles). Stretching that to 0..1 gives the density function a usable threshold range.
+const float SHAPE_LO = 0.65;
+const float SHAPE_HI = 0.96;
+
+void main() {
+    ivec3 size = imageSize(uOut);
+    ivec3 id = ivec3(gl_GlobalInvocationID);
+    if (any(greaterThanEqual(id, size))) return;
+
+    vec3 p = (vec3(id) + 0.5) / vec3(size);
+
+    // Perlin fbm: smooth large-scale billows. Periods 4, 8, 16, 32.
+    float perlinBase = perlinFbm(p, 4, 4, 100u);
+
+    // "Perlin-Worley" (Schneider 2015): the Perlin value fills in the space above a Worley
+    // floor, so the cell-shaped bumps survive but get smoother, less regular tops.
+    float worleyFloor = worleyInv(p, 6, 200u);
+    float perlinWorley = mix(worleyFloor, 1.0, perlinBase);
+
+    // Worley octaves at increasing frequency, weights sum to 1.
+    float worleyFbm = 0.625 * worleyInv(p, 8, 300u)
+                    + 0.250 * worleyInv(p, 16, 301u)
+                    + 0.125 * worleyInv(p, 32, 302u);
+
+    // Schneider's combine: remap(perlinWorley, worleyFbm - 1, 1, 0, 1).
+    float shape = clamp((perlinWorley - worleyFbm + 1.0) / (2.0 - worleyFbm), 0.0, 1.0);
+
+    shape = clamp((shape - SHAPE_LO) / (SHAPE_HI - SHAPE_LO), 0.0, 1.0);
+    imageStore(uOut, id, vec4(shape, 0.0, 0.0, 1.0));
+}

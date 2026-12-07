@@ -1,0 +1,32 @@
+#version 460 core
+#include "noise_common.glsl"
+
+// Procedural stand-in for the artist-painted weather texture (paper section 5.3.1).
+//   R = 2D cloud density / coverage
+//   G = cloud type index (0 = stratus, 0.5 = cumulus, 1 = cumulonimbus)
+// Tileable, so it can repeat over the world. Dispatch: size/8 in x and y.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(rg16f, binding = 0) uniform writeonly image2D uOut;
+
+const float COVERAGE = 0.6;   // 0 = clear sky, 1 = overcast. Edit while running to see it change.
+
+void main() {
+    ivec2 size = imageSize(uOut);
+    ivec2 id = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(id, size))) return;
+
+    vec2 uv = (vec2(id) + 0.5) / vec2(size);
+
+    // 2D tileable noise = a 3D tileable function sampled on a fixed z slice.
+    float fbm = perlinFbm(vec3(uv, 0.37), 4, 4, 500u);
+
+    // fbm is centred near 0.46; slide a soft threshold across it. ~0.2 wide ramp = soft edges.
+    float lo = mix(0.65, 0.35, COVERAGE);
+    float density = smoothstep(lo, lo + 0.2, fbm);
+
+    // Type varies slowly, and denser areas lean toward taller cloud types.
+    float typeNoise = smoothstep(0.3, 0.7, perlinFbm(vec3(uv, 0.81), 3, 2, 600u));
+    float type = clamp(mix(typeNoise, density, 0.5), 0.0, 1.0);
+
+    imageStore(uOut, id, vec4(density, type, 0.0, 1.0));
+}

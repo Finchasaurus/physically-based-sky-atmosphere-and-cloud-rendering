@@ -1,0 +1,39 @@
+#version 460 core
+
+// Procedural stand-in for the artist-painted cloud type texture (paper section 5.3.1).
+//   x axis = cloud type index (matches weather.g)
+//   y axis = normalised height inside the cloud layer (0 = base, 1 = top)
+//   R = density profile along height, G = erosion amount (0 smooth ... 1 fully eroded)
+// Dispatch: size/8 in x and y.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(rg16f, binding = 0) uniform writeonly image2D uOut;
+
+// Per type: (bottom, top, bottom fade, top fade), all as fractions of the layer height.
+const vec4 TYPE_SHAPE[3] = vec4[3](
+    vec4(0.00, 0.35, 0.12, 0.15),   // stratus: thin, flat-topped sheet
+    vec4(0.05, 0.80, 0.15, 0.45),   // cumulus: flat base, long rounded top
+    vec4(0.00, 1.00, 0.10, 0.30)    // cumulonimbus: fills the whole layer
+);
+const float TYPE_EROSION[3] = float[3](0.25, 0.55, 0.70);
+
+void main() {
+    ivec2 size = imageSize(uOut);
+    ivec2 id = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(id, size))) return;
+
+    vec2 uv = (vec2(id) + 0.5) / vec2(size);
+    float type = uv.x;
+    float y = uv.y;
+
+    // Blend between the three authored types.
+    float f = clamp(type, 0.0, 1.0) * 2.0;
+    int i0 = min(int(floor(f)), 1);
+    float w = f - float(i0);
+    vec4 prm = mix(TYPE_SHAPE[i0], TYPE_SHAPE[i0 + 1], w);
+    float erosionBase = mix(TYPE_EROSION[i0], TYPE_EROSION[i0 + 1], w);
+
+    float density = smoothstep(prm.x, prm.x + prm.z, y) * (1.0 - smoothstep(prm.y - prm.w, prm.y, y));
+    float erosion = clamp(erosionBase + 0.35 * y, 0.0, 1.0);   // more turbulence higher up
+
+    imageStore(uOut, id, vec4(density, erosion, 0.0, 1.0));
+}
