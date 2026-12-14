@@ -4,32 +4,24 @@
 #include "../atmosphere/camera.glsl"
 #include "cloud_common.glsl"
 
-// Cloud ray march, run as a compute pass at reduced resolution with temporal accumulation.
-//
-// Output texel (rgba16f):
-//   rgb = luminance to ADD on top of the sky (cloud light + aerial perspective haze in front of it)
-//   a   = transmittance to MULTIPLY the sky by
-// so the final pixel is   sky * a + rgb   and bilinear upsampling stays correct.
-//
-// Dispatch: ceil(width / 8) x ceil(height / 8) of the reduced-resolution target.
 layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout (rgba16f, binding = 0) uniform writeonly image2D uOut;
 layout (binding = 7) uniform sampler2D uHistory;
 
-uniform float uAspect;       // full-resolution width / height
+uniform float uAspect; // full-resolution width / height
 uniform vec3 uSunDir;
 uniform float uYaw;
 uniform float uPitch;
-uniform float uPrevYaw;      // last frame's camera, for reprojection
+uniform float uPrevYaw; // last frame's camera, for reprojection
 uniform float uPrevPitch;
 uniform float uCamHeight;
-uniform int uFrame;          // changes the jitter every frame so the accumulation converges
-uniform float uBlend;        // weight of the new frame (1 = no history)
+uniform int uFrame; // changes the jitter every frame so the accumulation converges
+uniform float uBlend; // weight of the new frame (1 = no history)
 uniform int uHistoryValid;
 
 const float CLOUD_SIGMA = 0.001;
-const int CLOUD_STEPS = 48;              // temporal accumulation makes up for fewer steps
+const int CLOUD_STEPS = 48; // temporal accumulation makes up for fewer steps
 const float CLOUD_MAX_DISTANCE = 150e3;
 
 const float PHASE_G0 = 0.8;
@@ -104,9 +96,9 @@ vec3 sunIlluminance(vec3 q, float jitter) {
 }
 
 struct CloudResult {
-    vec3 L;            // integrated scattered luminance
-    float T;           // transmittance through the layer
-    float meanDepth;   // transmittance-weighted mean sample distance (paper eq. 21)
+    vec3 L; // integrated scattered luminance
+    float T; // transmittance through the layer
+    float meanDepth; // transmittance-weighted mean sample distance (paper eq. 21)
 };
 
 CloudResult marchClouds(vec3 ro, vec3 rd, float jitter) {
@@ -148,7 +140,6 @@ CloudResult marchClouds(vec3 ro, vec3 rd, float jitter) {
         vec3 S = sigma * (sun + amb);
         float stepT = exp(-sigma * ds);
 
-        // Energy-conserving integration (paper eq. 17)
         vec3 integ = (S - S * stepT) / max(sigma, 1e-7);
         L += T * integ;
 
