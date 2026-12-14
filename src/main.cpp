@@ -12,7 +12,7 @@
 // Application
 constexpr int WIN_WIDTH = 1024;
 constexpr int WIN_HEIGHT = 720;
-const auto PROJECT_NAME = "Physically Based Sky Atmosphere and Cloud Rendering";
+constexpr auto PROJECT_NAME = "Physically Based Sky Atmosphere and Cloud Rendering";
 
 // Atmosphere LUT Sizes
 // Compute local sizes are 8x8 and 8x8x4
@@ -105,7 +105,6 @@ struct CloudShaders {
     const Shader &cloud_type;
 };
 
-// Prints driver errors (e.g. a glUniform call with the wrong type, or an image format mismatch)
 static void APIENTRY gl_debug_callback(GLenum, GLenum, GLuint, const GLenum severity, const GLsizei length,
                                        const GLchar *message, const void *) {
     if (severity == GL_DEBUG_SEVERITY_NOTIFICATION) {
