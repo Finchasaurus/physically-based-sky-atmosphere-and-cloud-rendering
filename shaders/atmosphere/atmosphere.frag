@@ -9,6 +9,7 @@ uniform float uYaw;
 uniform float uPitch;
 uniform float uCamHeight; // meters above ground
 uniform int uCloudsEnabled;
+uniform float uExposure;
 
 layout (binding = 8) uniform sampler2D uCloudTex;
 
@@ -18,7 +19,6 @@ layout (binding = 8) uniform sampler2D uCloudTex;
 
 const float SUN_ANGULAR_RADIUS = 0.0046 * 9.0; // radians
 const vec3 GROUND_ALBEDO = vec3(0.1, 0.2, 0.1);
-const float EXPOSURE = 0.6;
 
 void main() {
     float h = uCamHeight;
@@ -50,7 +50,7 @@ void main() {
         L = L * cloud.a + cloud.rgb;
     }
 
-    vec3 c = 1.0 - exp(-L * EXPOSURE);
+    vec3 c = 1.0 - exp(-L * uExposure);
     c = pow(c, vec3(1.0 / 2.2));
 
     fragColor = vec4(c, 1.0);

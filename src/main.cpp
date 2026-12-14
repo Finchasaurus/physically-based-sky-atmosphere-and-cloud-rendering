@@ -7,7 +7,10 @@
 #include <string>
 #include <GLFW/glfw3.h>
 
+#include "imgui.h"
 #include "shader_manager.h"
+#include "backends/imgui_impl_glfw.h"
+#include "backends/imgui_impl_opengl3.h"
 
 // Application
 constexpr int WIN_WIDTH = 1024;
@@ -25,8 +28,6 @@ constexpr int SHAPE_SIZE = 128; // shape noise: 128^3
 constexpr int EROSION_SIZE = 32; // erosion noise: 32^3
 constexpr int WEATHER_SIZE = 256; // weather map: 256^2
 constexpr int TYPE_W = 32, TYPE_H = 64; // cloud type: (type, height in layer)
-
-constexpr float CLOUD_RESOLUTION_SCALE = 0.5f;
 
 // Texture units. The cloud textures (0..3) are declared in cloud_common.glsl, the atmosphere
 constexpr GLuint UNIT_WEATHER = 0;
@@ -52,6 +53,7 @@ struct UniformLocations {
     GLint pitch = -1;
     GLint height = -1;
     GLint clouds_enabled = -1;
+    GLint exposure = -1;
 };
 
 struct CloudUniformLocations {
@@ -65,6 +67,9 @@ struct CloudUniformLocations {
     GLint frame = -1;
     GLint blend = -1;
     GLint history_valid = -1;
+    GLint cloud_sigma = -1;
+    GLint cloud_steps = -1;
+    GLint ambient_scale = -1;
 };
 
 struct DebugUniformLocations {
@@ -84,6 +89,17 @@ struct Atmosphere {
     bool clouds_enabled = true;
 };
 
+struct RenderSettings {
+    float exposure = 0.6f;
+    float cloud_sigma = 0.001f;
+    int cloud_steps = 48;
+    float ambient_scale = 0.5f;
+    float history_blend = 0.1f;
+    float cloud_resolution_scale = 0.5f;
+
+    bool operator==(const RenderSettings &) const = default;
+};
+
 struct CloudTextures {
     GLuint shape = 0;
     GLuint erosion = 0;
@@ -96,6 +112,7 @@ struct CloudTargets {
     int width = 0;
     int height = 0;
     int current = 0;
+    float scale = 1.0f;
 };
 
 struct CloudShaders {
@@ -138,10 +155,11 @@ static GLuint make_texture_3d(const int w, const int h, const int d, const GLenu
     return tex;
 }
 
-static CloudTargets create_cloud_targets(const int window_w, const int window_h) {
+static CloudTargets create_cloud_targets(const int window_w, const int window_h, const float scale) {
     CloudTargets t;
-    t.width = std::max(1, static_cast<int>(static_cast<float>(window_w) * CLOUD_RESOLUTION_SCALE));
-    t.height = std::max(1, static_cast<int>(static_cast<float>(window_h) * CLOUD_RESOLUTION_SCALE));
+    t.width = std::max(1, static_cast<int>(static_cast<float>(window_w) * scale));
+    t.height = std::max(1, static_cast<int>(static_cast<float>(window_h) * scale));
+    t.scale = scale;
 
     for (GLuint &tex: t.tex) {
         tex = make_texture_2d(t.width, t.height, GL_RGBA16F, GL_CLAMP_TO_EDGE);
@@ -262,6 +280,85 @@ static GLFWwindow *init_window() {
     return window;
 }
 
+static void init_imgui(GLFWwindow *window) {
+    IMGUI_CHECKVERSION();
+    ImGui::CreateContext();
+    ImGui::StyleColorsDark();
+
+    ImGui_ImplGlfw_InitForOpenGL(window, true);
+    ImGui_ImplOpenGL3_Init("#version 460");
+}
+
+static bool build_ui(Atmosphere &atmosphere, RenderSettings &settings, int &mode, float &slice,
+                     const CloudTargets &targets) {
+    bool reset_history = false;
+    const ImGuiIO &io = ImGui::GetIO();
+
+    ImGui::SetNextWindowPos(ImVec2(10.0f, 10.0f), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(360.0f, 0.0f), ImGuiCond_FirstUseEver);
+    ImGui::Begin("Controls");
+
+    ImGui::Text("%.1f FPS (%.2f ms)", io.Framerate, 1000.0f / std::max(io.Framerate, 1.0f));
+    ImGui::Text("Cloud target: %d x %d", targets.width, targets.height);
+    ImGui::TextDisabled("Tab hides this window. The camera ignores the mouse while it is over the UI.");
+
+    if (ImGui::CollapsingHeader("View", ImGuiTreeNodeFlags_DefaultOpen)) {
+        static constexpr const char *modes[] = {
+            "Sky + clouds", "Shape noise", "Erosion noise", "Weather map", "Cloud type", "Composed density"
+        };
+        ImGui::Combo("Mode", &mode, modes, IM_ARRAYSIZE(modes));
+
+        if (mode >= 1 && mode <= 2) {
+            ImGui::SliderFloat("Slice", &slice, 0.0f, 1.0f);
+        } else if (mode == 5) {
+            ImGui::SliderFloat("Height in layer", &slice, 0.0f, 1.0f);
+        }
+    }
+
+    if (ImGui::CollapsingHeader("Atmosphere", ImGuiTreeNodeFlags_DefaultOpen)) {
+        ImGui::Checkbox("Clouds", &atmosphere.clouds_enabled);
+        ImGui::SliderAngle("Sun angle", &atmosphere.sun_angle, -60.0f, 240.0f);
+        ImGui::SliderFloat("Camera height (m)", &atmosphere.camera_height, 1.0f, 20000.0f, "%.0f",
+                           ImGuiSliderFlags_Logarithmic);
+        ImGui::SliderFloat("Exposure", &settings.exposure, 0.05f, 4.0f, "%.2f", ImGuiSliderFlags_Logarithmic);
+    }
+
+    if (ImGui::CollapsingHeader("Clouds##CloudSettings", ImGuiTreeNodeFlags_DefaultOpen)) {
+        ImGui::SliderFloat("Extinction (1/m)", &settings.cloud_sigma, 0.0001f, 0.05f, "%.4f",
+                           ImGuiSliderFlags_Logarithmic);
+        ImGui::SliderInt("March steps", &settings.cloud_steps, 8, 128);
+        ImGui::SliderFloat("Ambient", &settings.ambient_scale, 0.0f, 2.0f);
+    }
+
+    if (ImGui::CollapsingHeader("Performance", ImGuiTreeNodeFlags_DefaultOpen)) {
+        static constexpr float scales[] = {0.25f, 0.5f, 0.75f, 1.0f};
+        static constexpr const char *scale_names[] = {
+            "Quarter (0.25)", "Half (0.5)", "Three quarter (0.75)", "Full (1.0)"
+        };
+
+        int scale_index = 1;
+        for (int i = 0; i < 4; i++) {
+            if (std::abs(scales[i] - settings.cloud_resolution_scale) < 0.01f) scale_index = i;
+        }
+
+        if (ImGui::Combo("Cloud resolution", &scale_index, scale_names, IM_ARRAYSIZE(scale_names))) {
+            settings.cloud_resolution_scale = scales[scale_index];
+        }
+
+        ImGui::SliderFloat("History blend", &settings.history_blend, 0.02f, 1.0f, "%.2f",
+                           ImGuiSliderFlags_Logarithmic);
+        ImGui::TextDisabled("Lower = smoother but slower to react. 1 = no accumulation.");
+
+        if (ImGui::Button("Reset history")) {
+            reset_history = true;
+        }
+    }
+
+    ImGui::End();
+
+    return reset_history;
+}
+
 // Registers and compiles all atmos shaders
 static void init_atmos_shaders(ShaderManager &manager) {
     manager.add("atmosphere", {
@@ -301,6 +398,7 @@ static UniformLocations get_uniform_locs(const GLuint program) {
         .pitch = glGetUniformLocation(program, "uPitch"),
         .height = glGetUniformLocation(program, "uCamHeight"),
         .clouds_enabled = glGetUniformLocation(program, "uCloudsEnabled"),
+        .exposure = glGetUniformLocation(program, "uExposure"),
     };
 }
 
@@ -316,6 +414,9 @@ static CloudUniformLocations get_cloud_uniform_locs(const GLuint program) {
         .frame = glGetUniformLocation(program, "uFrame"),
         .blend = glGetUniformLocation(program, "uBlend"),
         .history_valid = glGetUniformLocation(program, "uHistoryValid"),
+        .cloud_sigma = glGetUniformLocation(program, "uCloudSigma"),
+        .cloud_steps = glGetUniformLocation(program, "uCloudSteps"),
+        .ambient_scale = glGetUniformLocation(program, "uAmbientScale"),
     };
 }
 
@@ -328,8 +429,8 @@ static DebugUniformLocations get_debug_uniform_locs(const GLuint program) {
 }
 
 // update cam orientation from cursor pos
-static void update_camera(GLFWwindow *window, Camera &camera, const int w, const int h) {
-    if (!glfwGetWindowAttrib(window, GLFW_FOCUSED)) {
+static void update_camera(GLFWwindow *window, Camera &camera, const int w, const int h, const bool enabled) {
+    if (!enabled || !glfwGetWindowAttrib(window, GLFW_FOCUSED)) {
         return;
     }
 
@@ -378,6 +479,7 @@ static void update_uniforms(
     const UniformLocations &loc,
     const Camera &camera,
     const Atmosphere &atmosphere,
+    const RenderSettings &settings,
     const int w,
     const int h
 ) {
@@ -389,6 +491,7 @@ static void update_uniforms(
     glUniform1f(loc.pitch, camera.pitch);
     glUniform1f(loc.height, atmosphere.camera_height);
     glUniform1i(loc.clouds_enabled, atmosphere.clouds_enabled ? 1 : 0);
+    glUniform1f(loc.exposure, settings.exposure);
 }
 
 static void update_debug_uniforms(
@@ -425,6 +528,7 @@ static void render_clouds(
     const Camera &camera,
     const Camera &prev_camera,
     const Atmosphere &atmosphere,
+    const RenderSettings &settings,
     const int window_w,
     const int window_h,
     const int frame,
@@ -445,6 +549,9 @@ static void render_clouds(
     glUniform1i(loc.frame, frame);
     glUniform1f(loc.blend, blend);
     glUniform1i(loc.history_valid, history_valid ? 1 : 0);
+    glUniform1f(loc.cloud_sigma, settings.cloud_sigma);
+    glUniform1i(loc.cloud_steps, settings.cloud_steps);
+    glUniform1f(loc.ambient_scale, settings.ambient_scale);
 
     bind_atmosphere_luts(luts);
     bind_cloud_textures(clouds);
@@ -479,6 +586,10 @@ static void cleanup(GLFWwindow *window, const AtmosphereLuts &luts, const CloudT
 
     destroy_cloud_targets(targets);
 
+    ImGui_ImplOpenGL3_Shutdown();
+    ImGui_ImplGlfw_Shutdown();
+    ImGui::DestroyContext();
+
     glDeleteTextures(1, &luts.transmittance);
     glDeleteTextures(1, &luts.scattering_ray);
     glDeleteTextures(1, &luts.scattering_mie);
@@ -498,6 +609,8 @@ int main() {
     if (!window) {
         return EXIT_FAILURE;
     }
+
+    init_imgui(window);
 
     ShaderManager shader_manager;
     init_atmos_shaders(shader_manager);
@@ -572,6 +685,12 @@ int main() {
     int frame_index = 0;
     Camera prev_camera;
     float prev_sun_angle = 0.0f;
+    float prev_cam_height = 0.0f;
+
+    RenderSettings settings;
+    RenderSettings prev_settings = settings;
+    bool ui_visible = true;
+    bool tab_was_down = false;
 
     GLuint vao = 0;
     glGenVertexArrays(1, &vao);
@@ -644,34 +763,6 @@ int main() {
             debug_uniforms = get_debug_uniform_locs(debug_program);
         }
 
-        // Update frame timing and input
-        const double now = glfwGetTime();
-        const auto dt = static_cast<float>(now - last);
-        last = now;
-
-        update_sun(window, atmosphere, dt);
-
-        if (glfwGetKey(window, GLFW_KEY_UP) == GLFW_PRESS) {
-            slice += 0.25f * dt;
-        } else if (glfwGetKey(window, GLFW_KEY_DOWN) == GLFW_PRESS) {
-            slice -= 0.25f * dt;
-        }
-        slice = std::clamp(slice, 0.0f, 1.0f);
-
-        const bool c_down = glfwGetKey(window, GLFW_KEY_C) == GLFW_PRESS;
-        if (c_down && !c_was_down) {
-            atmosphere.clouds_enabled = !atmosphere.clouds_enabled;
-            std::cout << "Clouds " << (atmosphere.clouds_enabled ? "on" : "off") << std::endl;
-        }
-        c_was_down = c_down;
-
-        for (int i = 0; i < 6; i++) {
-            if (glfwGetKey(window, mode_keys[i]) == GLFW_PRESS && mode != i) {
-                mode = i;
-                std::cout << "Mode: " << i << std::endl;
-            }
-        }
-
         int w, h;
         glfwGetFramebufferSize(window, &w, &h);
 
@@ -680,13 +771,59 @@ int main() {
             continue;
         }
 
+        ImGui_ImplOpenGL3_NewFrame();
+        ImGui_ImplGlfw_NewFrame();
+        ImGui::NewFrame();
+
+        const ImGuiIO &io = ImGui::GetIO();
+
+        if (ui_visible && build_ui(atmosphere, settings, mode, slice, cloud_targets)) {
+            history_valid = false;
+        }
+
+        const double now = glfwGetTime();
+        const auto dt = static_cast<float>(now - last);
+        last = now;
+
+        if (!io.WantCaptureKeyboard) {
+            update_sun(window, atmosphere, dt);
+
+            if (glfwGetKey(window, GLFW_KEY_UP) == GLFW_PRESS) {
+                slice += 0.25f * dt;
+            } else if (glfwGetKey(window, GLFW_KEY_DOWN) == GLFW_PRESS) {
+                slice -= 0.25f * dt;
+            }
+
+            const bool c_down = glfwGetKey(window, GLFW_KEY_C) == GLFW_PRESS;
+            if (c_down && !c_was_down) {
+                atmosphere.clouds_enabled = !atmosphere.clouds_enabled;
+                std::cout << "Clouds " << (atmosphere.clouds_enabled ? "on" : "off") << std::endl;
+            }
+            c_was_down = c_down;
+
+            const bool tab_down = glfwGetKey(window, GLFW_KEY_TAB) == GLFW_PRESS;
+            if (tab_down && !tab_was_down) {
+                ui_visible = !ui_visible;
+            }
+            tab_was_down = tab_down;
+
+            for (int i = 0; i < 6; i++) {
+                if (glfwGetKey(window, mode_keys[i]) == GLFW_PRESS && mode != i) {
+                    mode = i;
+                    std::cout << "Mode: " << i << std::endl;
+                }
+            }
+        }
+
+        slice = std::clamp(slice, 0.0f, 1.0f);
+
         glViewport(0, 0, w, h);
 
-        update_camera(window, camera, w, h);
+        update_camera(window, camera, w, h, !io.WantCaptureMouse);
 
-        if (w != target_window_w || h != target_window_h) {
+        if (w != target_window_w || h != target_window_h || settings.cloud_resolution_scale != cloud_targets.scale) {
             destroy_cloud_targets(cloud_targets);
-            cloud_targets = create_cloud_targets(w, h);
+            cloud_targets = create_cloud_targets(w, h, settings.cloud_resolution_scale);
 
             target_window_w = w;
             target_window_h = h;
@@ -697,14 +834,23 @@ int main() {
             if (atmosphere.clouds_enabled) {
                 const float camera_delta = std::hypot(camera.yaw - prev_camera.yaw, camera.pitch - prev_camera.pitch);
                 const float sun_delta = std::abs(atmosphere.sun_angle - prev_sun_angle);
-                const float blend = history_valid
-                                        ? std::clamp(0.1f + 20.0f * camera_delta + 30.0f * sun_delta, 0.1f, 0.6f)
-                                        : 1.0f;
+                const bool settings_changed = settings != prev_settings || atmosphere.camera_height !=
+                                              prev_cam_height;
+                const float max_blend = std::max(0.6f, settings.history_blend);
+                float blend = 1.0f;
+
+                if (history_valid) {
+                    blend = std::min(max_blend, settings.history_blend + 20.0f * camera_delta + 30.0f * sun_delta);
+
+                    if (settings_changed) {
+                        blend = max_blend;
+                    }
+                }
 
                 cloud_targets.current = 1 - cloud_targets.current;
 
                 render_clouds(cloud_march_cs, cloud_uniforms, cloud_targets, luts, clouds, camera, prev_camera,
-                              atmosphere, w, h, frame_index, blend, history_valid);
+                              atmosphere, settings, w, h, frame_index, blend, history_valid);
 
                 history_valid = true;
             } else {
@@ -712,7 +858,7 @@ int main() {
             }
 
             glUseProgram(program);
-            update_uniforms(uniforms, camera, atmosphere, w, h);
+            update_uniforms(uniforms, camera, atmosphere, settings, w, h);
             render(luts, clouds, cloud_targets, vao);
         } else {
             history_valid = false;
@@ -724,7 +870,12 @@ int main() {
 
         prev_camera = camera;
         prev_sun_angle = atmosphere.sun_angle;
+        prev_cam_height = atmosphere.camera_height;
+        prev_settings = settings;
         frame_index++;
+
+        ImGui::Render();
+        ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
 
         glfwSwapBuffers(window);
         glfwPollEvents();

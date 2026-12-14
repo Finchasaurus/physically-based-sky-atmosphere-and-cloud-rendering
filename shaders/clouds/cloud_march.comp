@@ -20,15 +20,16 @@ uniform int uFrame; // changes the jitter every frame so the accumulation conver
 uniform float uBlend; // weight of the new frame (1 = no history)
 uniform int uHistoryValid;
 
-const float CLOUD_SIGMA = 0.001;
-const int CLOUD_STEPS = 48; // temporal accumulation makes up for fewer steps
+uniform float uCloudSigma; // extinction at density 1, per metre
+uniform int uCloudSteps;
+uniform float uAmbientScale;
+
 const float CLOUD_MAX_DISTANCE = 150e3;
 
 const float PHASE_G0 = 0.8;
 const float PHASE_G1 = -0.5;
 const float PHASE_W = 0.3;
 
-const float AMBIENT_SCALE = 0.5;
 const float AMBIENT_DESAT = 0.5;
 const float AMBIENT_BOUNCE = 0.3;
 
@@ -87,7 +88,7 @@ vec3 sunIlluminance(vec3 q, float jitter) {
 
     for (int i = 0; i < SHADOW_STEPS; i++) {
         vec3 sp = q + uSunDir * (travelled + len * jitter);
-        tau += CLOUD_SIGMA * cloudDensity(toCloudPos(sp), false) * len;
+        tau += uCloudSigma * cloudDensity(toCloudPos(sp), false) * len;
         travelled += len;
         len *= SHADOW_GROWTH;
     }
@@ -111,19 +112,19 @@ CloudResult marchClouds(vec3 ro, vec3 rd, float jitter) {
     if (!cloudSegment(ro, rd, t0, t1)) return res;
     t1 = min(t1, t0 + CLOUD_MAX_DISTANCE);
 
-    float ds = (t1 - t0) / float(CLOUD_STEPS);
+    float ds = (t1 - t0) / float(uCloudSteps);
     float phase = phaseDual(dot(rd, uSunDir));
 
     float midH = 0.5 * (CLOUD_BASE + CLOUD_TOP);
     vec3 ambient = skyRadiance(midH, 1.0, uSunDir.y, uSunDir.y);
-    ambient = mix(ambient, vec3(dot(ambient, vec3(0.2126, 0.7152, 0.0722))), AMBIENT_DESAT) * AMBIENT_SCALE;
+    ambient = mix(ambient, vec3(dot(ambient, vec3(0.2126, 0.7152, 0.0722))), AMBIENT_DESAT) * uAmbientScale;
 
     vec3 L = vec3(0.0);
     float T = 1.0;
     float depthSum = 0.0;
     float weightSum = 0.0;
 
-    for (int i = 0; i < CLOUD_STEPS; i++) {
+    for (int i = 0; i < uCloudSteps; i++) {
         float t = t0 + (float(i) + jitter) * ds;
         vec3 p = ro + rd * t;
         vec3 pos = toCloudPos(p);
@@ -131,7 +132,7 @@ CloudResult marchClouds(vec3 ro, vec3 rd, float jitter) {
         float den = cloudDensity(pos, true);
         if (den <= 0.0) continue;
 
-        float sigma = CLOUD_SIGMA * den;
+        float sigma = uCloudSigma * den;
         float hN = (pos.y - CLOUD_BASE) / (CLOUD_TOP - CLOUD_BASE);
 
         vec3 sun = sunIlluminance(p, fract(jitter + float(i) * 0.618034)) * phase;
