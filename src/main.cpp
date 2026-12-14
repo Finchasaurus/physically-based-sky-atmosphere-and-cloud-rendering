@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <string>
 #include <GLFW/glfw3.h>
 
 #include "shader_manager.h"
@@ -25,6 +26,16 @@ constexpr int EROSION_SIZE = 32; // erosion noise: 32^3
 constexpr int WEATHER_SIZE = 256; // weather map: 256^2
 constexpr int TYPE_W = 32, TYPE_H = 64; // cloud type: (type, height in layer)
 
+// Texture units. The cloud textures (0..3) are declared in cloud_common.glsl, the atmosphere
+// LUTs (4..6) in atmosphere.frag, so both can be bound for the same draw call.
+constexpr GLuint UNIT_WEATHER = 0;
+constexpr GLuint UNIT_CLOUD_TYPE = 1;
+constexpr GLuint UNIT_SHAPE = 2;
+constexpr GLuint UNIT_EROSION = 3;
+constexpr GLuint UNIT_TRANSMITTANCE = 4;
+constexpr GLuint UNIT_SCATTERING_RAY = 5;
+constexpr GLuint UNIT_SCATTERING_MIE = 6;
+
 struct AtmosphereLuts {
     GLuint transmittance = 0;
     GLuint scattering_ray = 0;
@@ -37,6 +48,7 @@ struct UniformLocations {
     GLint yaw = -1;
     GLint pitch = -1;
     GLint height = -1;
+    GLint clouds_enabled = -1;
 };
 
 struct DebugUniformLocations {
@@ -53,6 +65,7 @@ struct Camera {
 struct Atmosphere {
     float sun_angle = 0.2f;
     float camera_height = 100.0f;
+    bool clouds_enabled = true;
 };
 
 struct CloudTextures {
@@ -68,6 +81,16 @@ struct CloudShaders {
     const Shader &weather;
     const Shader &cloud_type;
 };
+
+// Prints driver errors (e.g. a glUniform call with the wrong type, or an image format mismatch)
+static void APIENTRY gl_debug_callback(GLenum, GLenum, GLuint, const GLenum severity, const GLsizei length,
+                                       const GLchar *message, const void *) {
+    if (severity == GL_DEBUG_SEVERITY_NOTIFICATION) {
+        return;
+    }
+
+    std::cerr << "GL: " << std::string(message, static_cast<size_t>(length)) << std::endl;
+}
 
 static void set_sampling(const GLuint tex, const GLint wrap) {
     glTextureParameteri(tex, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
@@ -85,7 +108,7 @@ static GLuint make_texture_2d(const int w, const int h, const GLenum format, con
     return tex;
 }
 
-static GLuint make_texture_3d(const int w, const int h, const int d, const GLenum format, const GLuint wrap) {
+static GLuint make_texture_3d(const int w, const int h, const int d, const GLenum format, const GLint wrap) {
     GLuint tex = 0;
     glCreateTextures(GL_TEXTURE_3D, 1, &tex);
     glTextureStorage3D(tex, 1, format, w, h, d);
@@ -102,7 +125,7 @@ static void bake_luts(const Shader &transmittance_cs, const Shader &scattering_c
 
     glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT);
 
-    // Pass 2: scattering
+    // Pass 2: scattering (samples the transmittance LUT on unit 0 inside scattering_lut.comp)
     scattering_cs.use();
     glBindTextureUnit(0, luts.transmittance);
     glBindImageTexture(0, luts.scattering_ray, 0, GL_TRUE, 0, GL_WRITE_ONLY, GL_RGBA16F);
@@ -121,6 +144,7 @@ static void bake_clouds(const CloudShaders &clouds, const CloudTextures &tex) {
     glBindImageTexture(0, tex.erosion, 0, GL_TRUE, 0, GL_WRITE_ONLY, GL_R16F);
     glDispatchCompute(EROSION_SIZE / 4, EROSION_SIZE / 4, EROSION_SIZE / 4);
 
+    // These two are RG16F textures: the image format here must match the shader's layout(rg16f).
     clouds.weather.use();
     glBindImageTexture(0, tex.weather, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RG16F);
     glDispatchCompute(WEATHER_SIZE / 8, WEATHER_SIZE / 8, 1);
@@ -131,7 +155,6 @@ static void bake_clouds(const CloudShaders &clouds, const CloudTextures &tex) {
 
     glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT);
 }
-
 
 // create atmos LUT texs
 static AtmosphereLuts create_luts() {
@@ -190,15 +213,7 @@ static GLFWwindow *init_window() {
 
     glEnable(GL_DEBUG_OUTPUT);
     glEnable(GL_DEBUG_OUTPUT_SYNCHRONOUS);
-    glDebugMessageCallback([](
-                       GLenum, GLenum, GLuint,
-                       const GLenum severity,
-                       const GLsizei len,
-                       const GLchar *msg, const void *
-                   ) {
-                               if (severity != GL_DEBUG_SEVERITY_NOTIFICATION)
-                                   std::cerr << "GL: " << std::string(msg, len) << std::endl;
-                           }, nullptr);
+    glDebugMessageCallback(gl_debug_callback, nullptr);
 
     glViewport(0, 0, WIN_WIDTH, WIN_HEIGHT);
 
@@ -242,6 +257,7 @@ static UniformLocations get_uniform_locs(const GLuint program) {
         .yaw = glGetUniformLocation(program, "uYaw"),
         .pitch = glGetUniformLocation(program, "uPitch"),
         .height = glGetUniformLocation(program, "uCamHeight"),
+        .clouds_enabled = glGetUniformLocation(program, "uCloudsEnabled"),
     };
 }
 
@@ -304,6 +320,7 @@ static void update_uniforms(
     glUniform1f(loc.yaw, camera.yaw);
     glUniform1f(loc.pitch, camera.pitch);
     glUniform1f(loc.height, atmosphere.camera_height);
+    glUniform1i(loc.clouds_enabled, atmosphere.clouds_enabled ? 1 : 0);
 }
 
 static void update_debug_uniforms(
@@ -318,20 +335,25 @@ static void update_debug_uniforms(
     glUniform1f(loc.slice, slice);
 }
 
-static void render(const AtmosphereLuts &luts, const GLuint vao) {
-    glBindTextureUnit(0, luts.transmittance);
-    glBindTextureUnit(1, luts.scattering_ray);
-    glBindTextureUnit(2, luts.scattering_mie);
+static void bind_cloud_textures(const CloudTextures &clouds) {
+    glBindTextureUnit(UNIT_WEATHER, clouds.weather);
+    glBindTextureUnit(UNIT_CLOUD_TYPE, clouds.cloud_type);
+    glBindTextureUnit(UNIT_SHAPE, clouds.shape);
+    glBindTextureUnit(UNIT_EROSION, clouds.erosion);
+}
+
+static void render(const AtmosphereLuts &luts, const CloudTextures &clouds, const GLuint vao) {
+    glBindTextureUnit(UNIT_TRANSMITTANCE, luts.transmittance);
+    glBindTextureUnit(UNIT_SCATTERING_RAY, luts.scattering_ray);
+    glBindTextureUnit(UNIT_SCATTERING_MIE, luts.scattering_mie);
+    bind_cloud_textures(clouds);
 
     glBindVertexArray(vao);
     glDrawArrays(GL_TRIANGLES, 0, 3);
 }
 
-static void render_debug(const CloudTextures clouds, const GLuint vao) {
-    glBindTextureUnit(0, clouds.weather);
-    glBindTextureUnit(1, clouds.cloud_type);
-    glBindTextureUnit(2, clouds.shape);
-    glBindTextureUnit(3, clouds.erosion);
+static void render_debug(const CloudTextures &clouds, const GLuint vao) {
+    bind_cloud_textures(clouds);
 
     glBindVertexArray(vao);
     glDrawArrays(GL_TRIANGLES, 0, 3);
@@ -406,6 +428,11 @@ int main() {
     const CloudTextures clouds = create_clouds();
     bake_clouds(cloud_cs, clouds);
 
+    // Remember which program ids the cloud textures were baked with, to detect hot reloads.
+    std::array baked_cloud_ids{
+        cloud_cs.shape.id(), cloud_cs.erosion.id(), cloud_cs.weather.id(), cloud_cs.cloud_type.id()
+    };
+
     // Initialize rendering state
     GLuint program = 0;
     UniformLocations uniforms;
@@ -421,14 +448,18 @@ int main() {
 
     double last = glfwGetTime();
 
-    // 0 = sky; 1..5 = cloud texture debug view
+    // 0 = sky + clouds; 1..5 = cloud texture debug view
     int mode = 0;
     float slice = 0.4f;
 
     constexpr int mode_keys[] = {GLFW_KEY_0, GLFW_KEY_1, GLFW_KEY_2, GLFW_KEY_3, GLFW_KEY_4, GLFW_KEY_5};
+    bool c_was_down = false;
+
+    std::cout << "Keys: 0 sky+clouds | 1 shape | 2 erosion | 3 weather | 4 cloud type | 5 density | "
+            "UP/DOWN slice | A/D sun | C toggle clouds" << std::endl;
 
     while (!glfwWindowShouldClose(window)) {
-        // Reload shaders and rebake LUTs when compute shaders change
+        // Reload shaders and rebake when compute shaders change
         shader_manager.reload_all();
 
         if (transmittance_cs.id() != baked_transmittance_id ||
@@ -439,6 +470,17 @@ int main() {
             baked_scattering_id = scattering_cs.id();
 
             std::cout << "Re-baked atmosphere LUTs!" << std::endl;
+        }
+
+        const std::array current_cloud_ids{
+            cloud_cs.shape.id(), cloud_cs.erosion.id(), cloud_cs.weather.id(), cloud_cs.cloud_type.id()
+        };
+
+        if (current_cloud_ids != baked_cloud_ids) {
+            bake_clouds(cloud_cs, clouds);
+            baked_cloud_ids = current_cloud_ids;
+
+            std::cout << "Re-baked cloud textures!" << std::endl;
         }
 
         // Update shader bindings when the render shader changes
@@ -466,11 +508,20 @@ int main() {
         last = now;
 
         update_sun(window, atmosphere, dt);
+
         if (glfwGetKey(window, GLFW_KEY_UP) == GLFW_PRESS) {
             slice += 0.25f * dt;
         } else if (glfwGetKey(window, GLFW_KEY_DOWN) == GLFW_PRESS) {
             slice -= 0.25f * dt;
         }
+        slice = std::clamp(slice, 0.0f, 1.0f);
+
+        const bool c_down = glfwGetKey(window, GLFW_KEY_C) == GLFW_PRESS;
+        if (c_down && !c_was_down) {
+            atmosphere.clouds_enabled = !atmosphere.clouds_enabled;
+            std::cout << "Clouds " << (atmosphere.clouds_enabled ? "on" : "off") << std::endl;
+        }
+        c_was_down = c_down;
 
         for (int i = 0; i < 6; i++) {
             if (glfwGetKey(window, mode_keys[i]) == GLFW_PRESS && mode != i) {
@@ -489,7 +540,7 @@ int main() {
         if (mode == 0) {
             glUseProgram(program);
             update_uniforms(uniforms, camera, atmosphere, w, h);
-            render(luts, vao);
+            render(luts, clouds, vao);
         } else {
             glUseProgram(debug_program);
             update_debug_uniforms(debug_uniforms, w, h, mode, slice);
