@@ -1,0 +1,226 @@
+#version 460 core
+#include "../atmosphere/atmosphere_common.glsl"
+#include "../atmosphere/atmosphere_lut.glsl"
+#include "../atmosphere/camera.glsl"
+#include "cloud_common.glsl"
+
+// Cloud ray march, run as a compute pass at reduced resolution with temporal accumulation.
+//
+// Output texel (rgba16f):
+//   rgb = luminance to ADD on top of the sky (cloud light + aerial perspective haze in front of it)
+//   a   = transmittance to MULTIPLY the sky by
+// so the final pixel is   sky * a + rgb   and bilinear upsampling stays correct.
+//
+// Dispatch: ceil(width / 8) x ceil(height / 8) of the reduced-resolution target.
+layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout (rgba16f, binding = 0) uniform writeonly image2D uOut;
+layout (binding = 7) uniform sampler2D uHistory;
+
+uniform float uAspect;       // full-resolution width / height
+uniform vec3 uSunDir;
+uniform float uYaw;
+uniform float uPitch;
+uniform float uPrevYaw;      // last frame's camera, for reprojection
+uniform float uPrevPitch;
+uniform float uCamHeight;
+uniform int uFrame;          // changes the jitter every frame so the accumulation converges
+uniform float uBlend;        // weight of the new frame (1 = no history)
+uniform int uHistoryValid;
+
+const float CLOUD_SIGMA = 0.001;
+const int CLOUD_STEPS = 48;              // temporal accumulation makes up for fewer steps
+const float CLOUD_MAX_DISTANCE = 150e3;
+
+const float PHASE_G0 = 0.8;
+const float PHASE_G1 = -0.5;
+const float PHASE_W = 0.3;
+
+const float AMBIENT_SCALE = 0.5;
+const float AMBIENT_DESAT = 0.5;
+const float AMBIENT_BOUNCE = 0.3;
+
+const int SHADOW_STEPS = 4;
+const float SHADOW_BASE = 150.0;
+const float SHADOW_GROWTH = 2.0;
+
+float phaseDual(float cosTheta) {
+    return mix(phaseHG(cosTheta, PHASE_G0), phaseHG(cosTheta, PHASE_G1), PHASE_W);
+}
+
+// Interleaved gradient noise (Jimenez), shifted every frame.
+float ign(vec2 p, int frame) {
+    p += 5.588238 * float(frame % 64);
+    return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+}
+
+vec3 toCloudPos(vec3 p) {
+    return vec3(p.x, length(p) - R_EARTH, p.z);
+}
+
+bool cloudSegment(vec3 ro, vec3 rd, out float t0, out float t1) {
+    float r = length(ro);
+    vec2 inner = raySphere(ro, rd, R_EARTH + CLOUD_BASE);
+    vec2 outer = raySphere(ro, rd, R_EARTH + CLOUD_TOP);
+
+    t0 = 0.0;
+    t1 = 0.0;
+
+    if (outer.y < 0.0) return false;
+
+    if (r < R_EARTH + CLOUD_BASE) {
+        t0 = inner.y;
+        t1 = outer.y;
+    } else if (r < R_EARTH + CLOUD_TOP) {
+        t1 = (inner.x > 0.0) ? inner.x : outer.y;
+    } else {
+        if (outer.x < 0.0) return false;
+
+        t0 = outer.x;
+        t1 = (inner.x > 0.0) ? inner.x : outer.y;
+    }
+
+    return t1 > t0;
+}
+
+vec3 sunIlluminance(vec3 q, float jitter) {
+    if (raySphere(q, uSunDir, R_EARTH).x > 0.0) return vec3(0.0);
+
+    float r = length(q);
+    vec3 atmos = transmittanceToTop(r - R_EARTH, dot(q / r, uSunDir));
+
+    float tau = 0.0;
+    float travelled = 0.0;
+    float len = SHADOW_BASE;
+
+    for (int i = 0; i < SHADOW_STEPS; i++) {
+        vec3 sp = q + uSunDir * (travelled + len * jitter);
+        tau += CLOUD_SIGMA * cloudDensity(toCloudPos(sp), false) * len;
+        travelled += len;
+        len *= SHADOW_GROWTH;
+    }
+
+    return SUN_ILLUMINANCE * atmos * exp(-tau);
+}
+
+struct CloudResult {
+    vec3 L;            // integrated scattered luminance
+    float T;           // transmittance through the layer
+    float meanDepth;   // transmittance-weighted mean sample distance (paper eq. 21)
+};
+
+CloudResult marchClouds(vec3 ro, vec3 rd, float jitter) {
+    CloudResult res;
+    res.L = vec3(0.0);
+    res.T = 1.0;
+    res.meanDepth = 0.0;
+
+    float t0, t1;
+    if (!cloudSegment(ro, rd, t0, t1)) return res;
+    t1 = min(t1, t0 + CLOUD_MAX_DISTANCE);
+
+    float ds = (t1 - t0) / float(CLOUD_STEPS);
+    float phase = phaseDual(dot(rd, uSunDir));
+
+    float midH = 0.5 * (CLOUD_BASE + CLOUD_TOP);
+    vec3 ambient = skyRadiance(midH, 1.0, uSunDir.y, uSunDir.y);
+    ambient = mix(ambient, vec3(dot(ambient, vec3(0.2126, 0.7152, 0.0722))), AMBIENT_DESAT) * AMBIENT_SCALE;
+
+    vec3 L = vec3(0.0);
+    float T = 1.0;
+    float depthSum = 0.0;
+    float weightSum = 0.0;
+
+    for (int i = 0; i < CLOUD_STEPS; i++) {
+        float t = t0 + (float(i) + jitter) * ds;
+        vec3 p = ro + rd * t;
+        vec3 pos = toCloudPos(p);
+
+        float den = cloudDensity(pos, true);
+        if (den <= 0.0) continue;
+
+        float sigma = CLOUD_SIGMA * den;
+        float hN = (pos.y - CLOUD_BASE) / (CLOUD_TOP - CLOUD_BASE);
+
+        vec3 sun = sunIlluminance(p, fract(jitter + float(i) * 0.618034)) * phase;
+        vec3 amb = ambient * mix(AMBIENT_BOUNCE, 1.0, hN);
+
+        vec3 S = sigma * (sun + amb);
+        float stepT = exp(-sigma * ds);
+
+        // Energy-conserving integration (paper eq. 17)
+        vec3 integ = (S - S * stepT) / max(sigma, 1e-7);
+        L += T * integ;
+
+        depthSum += T * t;
+        weightSum += T;
+
+        T *= stepT;
+        if (T < 0.005) break;
+    }
+
+    res.L = L;
+    res.T = T;
+    res.meanDepth = weightSum > 0.0 ? depthSum / weightSum : t0;
+    return res;
+}
+
+// Clouds with aerial perspective applied, packed as (additive rgb, transmittance).
+vec4 renderClouds(vec3 ro, vec3 rd, float jitter) {
+    CloudResult c = marchClouds(ro, rd, jitter);
+    if (c.T >= 1.0) return vec4(0.0, 0.0, 0.0, 1.0);
+
+    float h = uCamHeight;
+    float cosTheta = dot(rd, uSunDir);
+    vec3 Lscat = skyRadiance(h, rd.y, uSunDir.y, cosTheta);
+
+    // Aerial perspective between the camera and the cloud's mean depth, from the LUTs.
+    vec3 pm = ro + rd * c.meanDepth;
+    float rm = length(pm);
+    float hm = rm - R_EARTH;
+    float cosVm = dot(pm / rm, rd);
+    float cosSm = dot(pm / rm, uSunDir);
+
+    vec3 Tap = min(
+        transmittanceToTop(h, rd.y) / max(transmittanceToTop(hm, cosVm), vec3(1e-6)),
+        vec3(1.0)
+    );
+    vec3 apIn = max(Lscat - Tap * skyRadiance(hm, cosVm, cosSm, cosTheta), vec3(0.0));
+
+    // sky * T + (1 - T) * apIn + Tap * L
+    return vec4((1.0 - c.T) * apIn + Tap * c.L, c.T);
+}
+
+bool isBad(vec4 v) {
+    return any(isnan(v)) || any(isinf(v));
+}
+
+void main() {
+    ivec2 id = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(uOut);
+    if (any(greaterThanEqual(id, size))) return;
+
+    vec2 uv = (vec2(id) + 0.5) / vec2(size);
+    vec3 rd = viewRay(uv, uAspect, uYaw, uPitch);
+    vec3 ro = vec3(0.0, R_EARTH + uCamHeight, 0.0);
+
+    // Rays that hit the ground never reach the clouds.
+    vec4 current = vec4(0.0, 0.0, 0.0, 1.0);
+    if (raySphere(ro, rd, R_EARTH).x <= 0.0) {
+        current = renderClouds(ro, rd, ign(vec2(id), uFrame));
+    }
+    if (isBad(current)) current = vec4(0.0, 0.0, 0.0, 1.0);
+
+    // Temporal accumulation. The clouds are static in the world, so last frame's result for this
+    // direction is found by projecting the ray with last frame's camera.
+    vec4 result = current;
+    if (uHistoryValid != 0) {
+        vec2 prevUv;
+        if (projectToUv(rd, uAspect, uPrevYaw, uPrevPitch, prevUv)) {
+            vec4 history = textureLod(uHistory, prevUv, 0.0);
+            if (!isBad(history)) result = mix(history, current, uBlend);
+        }
+    }
+
+    imageStore(uOut, id, result);
+}

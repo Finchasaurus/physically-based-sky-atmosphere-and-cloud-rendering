@@ -26,8 +26,9 @@ constexpr int EROSION_SIZE = 32; // erosion noise: 32^3
 constexpr int WEATHER_SIZE = 256; // weather map: 256^2
 constexpr int TYPE_W = 32, TYPE_H = 64; // cloud type: (type, height in layer)
 
+constexpr float CLOUD_RESOLUTION_SCALE = 0.5f;
+
 // Texture units. The cloud textures (0..3) are declared in cloud_common.glsl, the atmosphere
-// LUTs (4..6) in atmosphere.frag, so both can be bound for the same draw call.
 constexpr GLuint UNIT_WEATHER = 0;
 constexpr GLuint UNIT_CLOUD_TYPE = 1;
 constexpr GLuint UNIT_SHAPE = 2;
@@ -35,6 +36,8 @@ constexpr GLuint UNIT_EROSION = 3;
 constexpr GLuint UNIT_TRANSMITTANCE = 4;
 constexpr GLuint UNIT_SCATTERING_RAY = 5;
 constexpr GLuint UNIT_SCATTERING_MIE = 6;
+constexpr GLuint UNIT_CLOUD_HISTORY = 7;
+constexpr GLuint UNIT_CLOUD_RESULT = 8;
 
 struct AtmosphereLuts {
     GLuint transmittance = 0;
@@ -49,6 +52,19 @@ struct UniformLocations {
     GLint pitch = -1;
     GLint height = -1;
     GLint clouds_enabled = -1;
+};
+
+struct CloudUniformLocations {
+    GLint aspect = -1;
+    GLint sun = -1;
+    GLint yaw = -1;
+    GLint pitch = -1;
+    GLint prev_yaw = -1;
+    GLint prev_pitch = -1;
+    GLint height = -1;
+    GLint frame = -1;
+    GLint blend = -1;
+    GLint history_valid = -1;
 };
 
 struct DebugUniformLocations {
@@ -73,6 +89,13 @@ struct CloudTextures {
     GLuint erosion = 0;
     GLuint weather = 0;
     GLuint cloud_type = 0;
+};
+
+struct CloudTargets {
+    GLuint tex[2] = {0, 0};
+    int width = 0;
+    int height = 0;
+    int current = 0;
 };
 
 struct CloudShaders {
@@ -114,6 +137,26 @@ static GLuint make_texture_3d(const int w, const int h, const int d, const GLenu
     glTextureStorage3D(tex, 1, format, w, h, d);
     set_sampling(tex, wrap);
     return tex;
+}
+
+static CloudTargets create_cloud_targets(const int window_w, const int window_h) {
+    CloudTargets t;
+    t.width = std::max(1, static_cast<int>(static_cast<float>(window_w) * CLOUD_RESOLUTION_SCALE));
+    t.height = std::max(1, static_cast<int>(static_cast<float>(window_h) * CLOUD_RESOLUTION_SCALE));
+
+    for (GLuint &tex: t.tex) {
+        tex = make_texture_2d(t.width, t.height, GL_RGBA16F, GL_CLAMP_TO_EDGE);
+
+        constexpr float clear[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+        glClearTexImage(tex, 0, GL_RGBA, GL_FLOAT, clear);
+    }
+
+    return t;
+}
+
+static void destroy_cloud_targets(CloudTargets &t) {
+    glDeleteTextures(2, t.tex);
+    t = CloudTargets{};
 }
 
 // Rebuilds both LUTs. Only needed at startup or when an atmosphere parameter / compute shader changes
@@ -241,6 +284,7 @@ static void init_cloud_shaders(ShaderManager &manager) {
     manager.add("noise_erosion", {.compute = SHADER_DIR "clouds/noise_erosion.comp"});
     manager.add("weather", {.compute = SHADER_DIR "clouds/weather.comp"});
     manager.add("cloud_type", {.compute = SHADER_DIR "clouds/cloud_type.comp"});
+    manager.add("cloud_march", {.compute = SHADER_DIR "clouds/cloud_march.comp"});
 
     // lamo we're gonna reuse the fullscreen vertex shader
     manager.add("noise_debug", {
@@ -258,6 +302,21 @@ static UniformLocations get_uniform_locs(const GLuint program) {
         .pitch = glGetUniformLocation(program, "uPitch"),
         .height = glGetUniformLocation(program, "uCamHeight"),
         .clouds_enabled = glGetUniformLocation(program, "uCloudsEnabled"),
+    };
+}
+
+static CloudUniformLocations get_cloud_uniform_locs(const GLuint program) {
+    return {
+        .aspect = glGetUniformLocation(program, "uAspect"),
+        .sun = glGetUniformLocation(program, "uSunDir"),
+        .yaw = glGetUniformLocation(program, "uYaw"),
+        .pitch = glGetUniformLocation(program, "uPitch"),
+        .prev_yaw = glGetUniformLocation(program, "uPrevYaw"),
+        .prev_pitch = glGetUniformLocation(program, "uPrevPitch"),
+        .height = glGetUniformLocation(program, "uCamHeight"),
+        .frame = glGetUniformLocation(program, "uFrame"),
+        .blend = glGetUniformLocation(program, "uBlend"),
+        .history_valid = glGetUniformLocation(program, "uHistoryValid"),
     };
 }
 
@@ -302,6 +361,20 @@ static void update_sun(GLFWwindow *window, Atmosphere &atmosphere, const float d
     }
 }
 
+struct Vec3f {
+    float x, y, z;
+};
+
+static Vec3f sun_direction(const Atmosphere &atmosphere) {
+    const float sx = std::cos(atmosphere.sun_angle);
+    const float sy = std::sin(atmosphere.sun_angle);
+    constexpr float sz = 0.3f;
+
+    const float inv = 1.0f / std::sqrt(sx * sx + sy * sy + sz * sz);
+
+    return {.x = sx * inv, .y = sy * inv, .z = sz * inv};
+}
+
 static void update_uniforms(
     const UniformLocations &loc,
     const Camera &camera,
@@ -309,14 +382,10 @@ static void update_uniforms(
     const int w,
     const int h
 ) {
-    const float sx = std::cos(atmosphere.sun_angle);
-    const float sy = std::sin(atmosphere.sun_angle);
-    constexpr float sz = 0.3f;
-
-    const float inv = 1.0f / std::sqrt(sx * sx + sy * sy + sz * sz);
+    const Vec3f sun = sun_direction(atmosphere);
 
     glUniform2f(loc.res, static_cast<float>(w), static_cast<float>(h));
-    glUniform3f(loc.sun, sx * inv, sy * inv, sz * inv);
+    glUniform3f(loc.sun, sun.x, sun.y, sun.z);
     glUniform1f(loc.yaw, camera.yaw);
     glUniform1f(loc.pitch, camera.pitch);
     glUniform1f(loc.height, atmosphere.camera_height);
@@ -342,11 +411,57 @@ static void bind_cloud_textures(const CloudTextures &clouds) {
     glBindTextureUnit(UNIT_EROSION, clouds.erosion);
 }
 
-static void render(const AtmosphereLuts &luts, const CloudTextures &clouds, const GLuint vao) {
+static void bind_atmosphere_luts(const AtmosphereLuts &luts) {
     glBindTextureUnit(UNIT_TRANSMITTANCE, luts.transmittance);
     glBindTextureUnit(UNIT_SCATTERING_RAY, luts.scattering_ray);
     glBindTextureUnit(UNIT_SCATTERING_MIE, luts.scattering_mie);
+}
+
+static void render_clouds(
+    const Shader &cloud_march_cs,
+    const CloudUniformLocations &loc,
+    const CloudTargets &targets,
+    const AtmosphereLuts &luts,
+    const CloudTextures &clouds,
+    const Camera &camera,
+    const Camera &prev_camera,
+    const Atmosphere &atmosphere,
+    const int window_w,
+    const int window_h,
+    const int frame,
+    const float blend,
+    const bool history_valid
+) {
+    cloud_march_cs.use();
+
+    const Vec3f sun = sun_direction(atmosphere);
+
+    glUniform1f(loc.aspect, static_cast<float>(window_w) / static_cast<float>(std::max(window_h, 1)));
+    glUniform3f(loc.sun, sun.x, sun.y, sun.z);
+    glUniform1f(loc.yaw, camera.yaw);
+    glUniform1f(loc.pitch, camera.pitch);
+    glUniform1f(loc.prev_yaw, prev_camera.yaw);
+    glUniform1f(loc.prev_pitch, prev_camera.pitch);
+    glUniform1f(loc.height, atmosphere.camera_height);
+    glUniform1i(loc.frame, frame);
+    glUniform1f(loc.blend, blend);
+    glUniform1i(loc.history_valid, history_valid ? 1 : 0);
+
+    bind_atmosphere_luts(luts);
     bind_cloud_textures(clouds);
+    glBindTextureUnit(UNIT_CLOUD_HISTORY, targets.tex[1 - targets.current]);
+    glBindImageTexture(0, targets.tex[targets.current], 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA16F);
+
+    glDispatchCompute((targets.width + 7) / 8, (targets.height + 7) / 8, 1);
+
+    glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT);
+}
+
+static void render(const AtmosphereLuts &luts, const CloudTextures &clouds, const CloudTargets &targets,
+                   const GLuint vao) {
+    bind_atmosphere_luts(luts);
+    bind_cloud_textures(clouds);
+    glBindTextureUnit(UNIT_CLOUD_RESULT, targets.tex[targets.current]);
 
     glBindVertexArray(vao);
     glDrawArrays(GL_TRIANGLES, 0, 3);
@@ -359,8 +474,11 @@ static void render_debug(const CloudTextures &clouds, const GLuint vao) {
     glDrawArrays(GL_TRIANGLES, 0, 3);
 }
 
-static void cleanup(GLFWwindow *window, const AtmosphereLuts &luts, const CloudTextures &clouds, const GLuint vao) {
+static void cleanup(GLFWwindow *window, const AtmosphereLuts &luts, const CloudTextures &clouds, CloudTargets &targets,
+                    const GLuint vao) {
     glDeleteVertexArrays(1, &vao);
+
+    destroy_cloud_targets(targets);
 
     glDeleteTextures(1, &luts.transmittance);
     glDeleteTextures(1, &luts.scattering_ray);
@@ -392,11 +510,12 @@ int main() {
     const Shader &scattering_cs = shader_manager.get("scattering_lut");
 
     const Shader &debug_shader = shader_manager.get("noise_debug");
+    const Shader &cloud_march_cs = shader_manager.get("cloud_march");
     const CloudShaders cloud_cs{
-        shader_manager.get("noise_shape"),
-        shader_manager.get("noise_erosion"),
-        shader_manager.get("weather"),
-        shader_manager.get("cloud_type")
+        .shape = shader_manager.get("noise_shape"),
+        .erosion = shader_manager.get("noise_erosion"),
+        .weather = shader_manager.get("weather"),
+        .cloud_type = shader_manager.get("cloud_type")
     };
 
     const std::array compute_shaders{
@@ -405,7 +524,8 @@ int main() {
         &cloud_cs.shape,
         &cloud_cs.erosion,
         &cloud_cs.weather,
-        &cloud_cs.cloud_type
+        &cloud_cs.cloud_type,
+        &cloud_march_cs
     };
 
     for (const Shader *s: compute_shaders) {
@@ -439,6 +559,20 @@ int main() {
 
     GLuint debug_program = 0;
     DebugUniformLocations debug_uniforms;
+
+    GLuint cloud_march_program = 0;
+    CloudUniformLocations cloud_uniforms;
+
+    // cloud targets reduced res recreation when win size changes
+    int target_window_w = 0;
+    int target_window_h = 0;
+    CloudTargets cloud_targets;
+
+    // temporal accumulation state
+    bool history_valid = false;
+    int frame_index = 0;
+    Camera prev_camera;
+    float prev_sun_angle = 0.0f;
 
     GLuint vao = 0;
     glGenVertexArrays(1, &vao);
@@ -495,6 +629,15 @@ int main() {
         }
 
         if (
+            const GLuint new_program = cloud_march_cs.id();
+            new_program != cloud_march_program
+        ) {
+            cloud_march_program = new_program;
+            cloud_uniforms = get_cloud_uniform_locs(cloud_march_program);
+            history_valid = false;
+        }
+
+        if (
             const GLuint new_program = debug_shader.id();
             new_program != debug_program
         ) {
@@ -533,25 +676,62 @@ int main() {
         int w, h;
         glfwGetFramebufferSize(window, &w, &h);
 
+        if (w <= 0 || h <= 0) {
+            glfwPollEvents();
+            continue;
+        }
+
         glViewport(0, 0, w, h);
 
         update_camera(window, camera, w, h);
 
+        if (w != target_window_w || h != target_window_h) {
+            destroy_cloud_targets(cloud_targets);
+            cloud_targets = create_cloud_targets(w, h);
+
+            target_window_w = w;
+            target_window_h = h;
+            history_valid = false;
+        }
+
         if (mode == 0) {
+            if (atmosphere.clouds_enabled) {
+                const float camera_delta = std::hypot(camera.yaw - prev_camera.yaw, camera.pitch - prev_camera.pitch);
+                const float sun_delta = std::abs(atmosphere.sun_angle - prev_sun_angle);
+                const float blend = history_valid
+                                        ? std::clamp(0.1f + 20.0f * camera_delta + 30.0f * sun_delta, 0.1f, 0.6f)
+                                        : 1.0f;
+
+                cloud_targets.current = 1 - cloud_targets.current;
+
+                render_clouds(cloud_march_cs, cloud_uniforms, cloud_targets, luts, clouds, camera, prev_camera,
+                              atmosphere, w, h, frame_index, blend, history_valid);
+
+                history_valid = true;
+            } else {
+                history_valid = false;
+            }
+
             glUseProgram(program);
             update_uniforms(uniforms, camera, atmosphere, w, h);
-            render(luts, clouds, vao);
+            render(luts, clouds, cloud_targets, vao);
         } else {
+            history_valid = false;
+
             glUseProgram(debug_program);
             update_debug_uniforms(debug_uniforms, w, h, mode, slice);
             render_debug(clouds, vao);
         }
 
+        prev_camera = camera;
+        prev_sun_angle = atmosphere.sun_angle;
+        frame_index++;
+
         glfwSwapBuffers(window);
         glfwPollEvents();
     }
 
-    cleanup(window, luts, clouds, vao);
+    cleanup(window, luts, clouds, cloud_targets, vao);
 
     return EXIT_SUCCESS;
 }

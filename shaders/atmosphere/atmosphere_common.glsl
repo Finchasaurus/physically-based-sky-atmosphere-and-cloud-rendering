@@ -15,8 +15,9 @@ const vec3 SIGMA_A_OZONE = vec3(3.426, 8.298, 0.356) * 0.06e-5;
 
 // (near, far) dist or (-1, -1) miss
 vec2 raySphere(vec3 o, vec3 d, float r) {
+    float len = length(o);
     float b = dot(o, d);
-    float c = dot(o, o) - r * r;
+    float c = (len - r) * (len + r);
     float h = b * b - c;
 
     if (h < 0.0) return vec2(-1.0);
@@ -94,7 +95,7 @@ void scatteringFromUvw(vec3 uvw, vec3 res, out float h, out float cosV, out floa
         t = pow(t, 5.0);
         cosV = min(ch - t * (ch + 1.0), ch - 1e-4);
     }
-    
+
     cosV = clamp(cosV, -1.0, 1.0);
     float z = clamp((uvw.z * res.z - 0.5) / (res.z - 1.0), 0.0, 1.0);
     cosS = unitToCos(z);
