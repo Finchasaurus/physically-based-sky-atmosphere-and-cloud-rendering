@@ -3,12 +3,12 @@ in vec2 vUV;
 out vec4 fragColor;
 
 uniform vec2 uRes;
-uniform int uMode;    // 1 shape, 2 erosion, 3 weather, 4 cloud type, 5 composed density
-uniform float uSlice;   // 0..1: z slice for 3D noise, or height fraction for mode 5
+uniform int uMode; // 1 shape, 2 erosion, 3 weather, 4 cloud type, 5 composed density
+uniform float uSlice; // 0..1: z slice for 3D noise, or height fraction for mode 5
 
 #include "cloud_common.glsl"
 
-const float DEBUG_EXTENT = 40000.0;   // metres shown (vertically) in mode 5
+const float DEBUG_EXTENT = 40000.0; // metres shown (vertically) in mode 5
 
 void main() {
     // Square preview anchored bottom-left, 1.0 tall.

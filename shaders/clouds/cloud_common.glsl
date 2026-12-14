@@ -1,20 +1,14 @@
-// Cloud density evaluation shared by the debug viewer and (next stage) the ray marcher.
-// Included, so no #version here.
-//
-// World convention for this file: pos.xz = horizontal metres, pos.y = height above the ground.
-// When ray marching on a planet, convert with  pos.y = length(p) - R_EARTH.
-
-layout (binding = 0) uniform sampler2D uWeatherTex;      // rg: density, type
-layout (binding = 1) uniform sampler2D uCloudTypeTex;    // rg: height profile, erosion
-layout (binding = 2) uniform sampler3D uShapeNoiseTex;   // r : base shape
+layout (binding = 0) uniform sampler2D uWeatherTex; // rg: density, type
+layout (binding = 1) uniform sampler2D uCloudTypeTex; // rg: height profile, erosion
+layout (binding = 2) uniform sampler3D uShapeNoiseTex; // r : base shape
 layout (binding = 3) uniform sampler3D uErosionNoiseTex; // r : erosion
 
-const float CLOUD_BASE = 1500.0;    // m above ground
+const float CLOUD_BASE = 1500.0; // m above ground
 const float CLOUD_TOP = 4000.0;
 
-const float WEATHER_TILE = 40000.0;   // world metres covered by one weather texture
-const float SHAPE_TILE = 12000.0;   // one shape-noise tile (finest Worley cell ~ 375 m)
-const float EROSION_TILE = 1200.0;    // one erosion tile (finest Worley cell ~ 75 m)
+const float WEATHER_TILE = 40000.0; // world metres covered by one weather texture
+const float SHAPE_TILE = 12000.0; // one shape-noise tile (finest Worley cell ~ 375 m)
+const float EROSION_TILE = 1200.0; // one erosion tile (finest Worley cell ~ 75 m)
 
 const float EROSION_STRENGTH = 0.4;
 

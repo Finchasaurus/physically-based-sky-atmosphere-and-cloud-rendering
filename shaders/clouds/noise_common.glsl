@@ -1,12 +1,3 @@
-// Tileable noise library for the cloud textures (included, so no #version here).
-// All functions take p in [0,1)^3 and an integer `period` = number of lattice cells per tile.
-// Cell indices wrap modulo `period`, so the result repeats seamlessly every 1.0 in p.
-//
-// This is a GLSL port of the numpy prototype used to pick the constants below
-// (value ranges, contrast), so change them together.
-
-// Raw 3D Perlin with random gradients only reaches about +-0.5. Doubling it makes the
-// fbm span roughly 0.23..0.76 instead of 0.37..0.63.
 const float PERLIN_GAIN = 2.0;
 
 // PCG 3D integer hash (Jarzynski & Olano, "Hash Functions for GPU Rendering").

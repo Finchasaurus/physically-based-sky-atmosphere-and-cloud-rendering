@@ -1,18 +1,13 @@
 #version 460 core
 
-// Procedural stand-in for the artist-painted cloud type texture (paper section 5.3.1).
-//   x axis = cloud type index (matches weather.g)
-//   y axis = normalised height inside the cloud layer (0 = base, 1 = top)
-//   R = density profile along height, G = erosion amount (0 smooth ... 1 fully eroded)
-// Dispatch: size/8 in x and y.
-layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
-layout(rg16f, binding = 0) uniform writeonly image2D uOut;
+layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout (rg16f, binding = 0) uniform writeonly image2D uOut;
 
 // Per type: (bottom, top, bottom fade, top fade), all as fractions of the layer height.
 const vec4 TYPE_SHAPE[3] = vec4[3](
-    vec4(0.00, 0.35, 0.12, 0.15),   // stratus: thin, flat-topped sheet
-    vec4(0.05, 0.80, 0.15, 0.45),   // cumulus: flat base, long rounded top
-    vec4(0.00, 1.00, 0.10, 0.30)    // cumulonimbus: fills the whole layer
+vec4(0.00, 0.35, 0.12, 0.15), // stratus: thin, flat-topped sheet
+vec4(0.05, 0.80, 0.15, 0.45), // cumulus: flat base, long rounded top
+vec4(0.00, 1.00, 0.10, 0.30)    // cumulonimbus: fills the whole layer
 );
 const float TYPE_EROSION[3] = float[3](0.25, 0.55, 0.70);
 
