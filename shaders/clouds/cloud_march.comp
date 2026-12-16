@@ -24,6 +24,12 @@ uniform float uCloudSigma; // extinction at density 1, per metre
 uniform int uCloudSteps;
 uniform float uAmbientScale;
 
+// sigma_s * a^n, sigma_e * b^n and a phase function whose anisotropy is scaled by c^n.
+uniform int uMsOctaves; // 1 = single scattering only
+uniform float uMsA;
+uniform float uMsB;
+uniform float uMsC;
+
 const float CLOUD_MAX_DISTANCE = 150e3;
 
 const float PHASE_G0 = 0.8;
@@ -36,10 +42,6 @@ const float AMBIENT_BOUNCE = 0.3;
 const int SHADOW_STEPS = 4;
 const float SHADOW_BASE = 150.0;
 const float SHADOW_GROWTH = 2.0;
-
-float phaseDual(float cosTheta) {
-    return mix(phaseHG(cosTheta, PHASE_G0), phaseHG(cosTheta, PHASE_G1), PHASE_W);
-}
 
 // Interleaved gradient noise (Jimenez), shifted every frame.
 float ign(vec2 p, int frame) {
@@ -76,13 +78,20 @@ bool cloudSegment(vec3 ro, vec3 rd, out float t0, out float t1) {
     return t1 > t0;
 }
 
-vec3 sunIlluminance(vec3 q, float jitter) {
-    if (raySphere(q, uSunDir, R_EARTH).x > 0.0) return vec3(0.0);
+const int MAX_OCTAVES = 4;
+
+// the sun's light reaching q
+// split into the atmosphere transmittance and the cloud optical depth towards the sun so the octaves can re-use one shadow march
+// octave n sees exp(-tau * b^n)
+bool sunVisibility(vec3 q, float jitter, out vec3 atmos, out float tau) {
+    atmos = vec3(0.0);
+    tau = 0.0;
+
+    if (raySphere(q, uSunDir, R_EARTH).x > 0.0) return false;
 
     float r = length(q);
-    vec3 atmos = transmittanceToTop(r - R_EARTH, dot(q / r, uSunDir));
+    atmos = transmittanceToTop(r - R_EARTH, dot(q / r, uSunDir));
 
-    float tau = 0.0;
     float travelled = 0.0;
     float len = SHADOW_BASE;
 
@@ -93,16 +102,46 @@ vec3 sunIlluminance(vec3 q, float jitter) {
         len *= SHADOW_GROWTH;
     }
 
-    return SUN_ILLUMINANCE * atmos * exp(-tau);
+    return true;
 }
+
+vec3 computeAmbient() {
+    float h = 0.5 * (CLOUD_BASE + CLOUD_TOP);
+    float cosS = uSunDir.y;
+    float sinS = sqrt(max(1.0 - cosS * cosS, 0.0));
+
+    vec3 sky = skyRadianceUnit(h, 1.0, cosS, cosS) * 0.0761;
+
+    const float ringCos[2] = float[2](0.70711, 0.25882); // zenith-angle cosines of the 45 and 15 degree elevation rings
+    const float ringWeight[2] = float[2](0.5412, 0.3827); // solid angle share of each ring (cap + rings = 1 hemisphere)
+
+    for (int ring = 0; ring < 2; ring++) {
+        float cosV = ringCos[ring];
+        float sinV = sqrt(1.0 - cosV * cosV);
+
+        for (int k = 0; k < 4; k++) {
+            float phi = 1.5707963 * float(k);
+            float cosTheta = cosV * cosS + sinV * sinS * cos(phi); // angle to the sun, no azimuth in the LUT
+            sky += skyRadianceUnit(h, cosV, cosS, cosTheta) * (ringWeight[ring] * 0.25);
+        }
+    }
+
+    vec3 ground = GROUND_ALBEDO / PI * transmittanceToTop(0.0, cosS) * max(cosS, 0.0);
+
+    vec3 ambient = 0.5 * (sky + ground) * sunOuterIlluminance();
+    ambient = mix(ambient, vec3(dot(ambient, vec3(0.2126, 0.7152, 0.0722))), AMBIENT_DESAT) * uAmbientScale;
+    return ambient;
+}
+
+shared vec3 sharedAmbient; // identical for every pixel, so each work group computes it once
 
 struct CloudResult {
     vec3 L; // integrated scattered luminance
     float T; // transmittance through the layer
-    float meanDepth; // transmittance-weighted mean sample distance (paper eq. 21)
+    float meanDepth; // transmittance-weighted mean sample distance
 };
 
-CloudResult marchClouds(vec3 ro, vec3 rd, float jitter) {
+CloudResult marchClouds(vec3 ro, vec3 rd, float jitter, vec3 ambient) {
     CloudResult res;
     res.L = vec3(0.0);
     res.T = 1.0;
@@ -113,11 +152,18 @@ CloudResult marchClouds(vec3 ro, vec3 rd, float jitter) {
     t1 = min(t1, t0 + CLOUD_MAX_DISTANCE);
 
     float ds = (t1 - t0) / float(uCloudSteps);
-    float phase = phaseDual(dot(rd, uSunDir));
 
-    float midH = 0.5 * (CLOUD_BASE + CLOUD_TOP);
-    vec3 ambient = skyRadiance(midH, 1.0, uSunDir.y, uSunDir.y);
-    ambient = mix(ambient, vec3(dot(ambient, vec3(0.2126, 0.7152, 0.0722))), AMBIENT_DESAT) * uAmbientScale;
+    float cosSun = dot(rd, uSunDir);
+    float msPhase[MAX_OCTAVES];
+    float anisotropy = 1.0;
+    for (int n = 0; n < MAX_OCTAVES; n++) {
+        msPhase[n] = mix(phaseHG(cosSun, PHASE_G0 * anisotropy), phaseHG(cosSun, PHASE_G1 * anisotropy), PHASE_W);
+        anisotropy *= uMsC;
+    }
+
+    int octaves = clamp(uMsOctaves, 1, MAX_OCTAVES);
+    float msA = min(uMsA, uMsB);
+    vec3 sunE = sunOuterIlluminance();
 
     vec3 L = vec3(0.0);
     float T = 1.0;
@@ -135,7 +181,20 @@ CloudResult marchClouds(vec3 ro, vec3 rd, float jitter) {
         float sigma = uCloudSigma * den;
         float hN = (pos.y - CLOUD_BASE) / (CLOUD_TOP - CLOUD_BASE);
 
-        vec3 sun = sunIlluminance(p, fract(jitter + float(i) * 0.618034)) * phase;
+        vec3 sun = vec3(0.0);
+        vec3 atmos;
+        float tau;
+        if (sunVisibility(p, fract(jitter + float(i) * 0.618034), atmos, tau)) {
+            float aN = 1.0;
+            float bN = 1.0;
+            float octaveSum = 0.0;
+            for (int n = 0; n < octaves; n++) {
+                octaveSum += aN * msPhase[n] * exp(-tau * bN);
+                aN *= msA;
+                bN *= uMsB;
+            }
+            sun = sunE * atmos * octaveSum;
+        }
         vec3 amb = ambient * mix(AMBIENT_BOUNCE, 1.0, hN);
 
         vec3 S = sigma * (sun + amb);
@@ -158,8 +217,8 @@ CloudResult marchClouds(vec3 ro, vec3 rd, float jitter) {
 }
 
 // Clouds with aerial perspective applied, packed as (additive rgb, transmittance).
-vec4 renderClouds(vec3 ro, vec3 rd, float jitter) {
-    CloudResult c = marchClouds(ro, rd, jitter);
+vec4 renderClouds(vec3 ro, vec3 rd, float jitter, vec3 ambient) {
+    CloudResult c = marchClouds(ro, rd, jitter, ambient);
     if (c.T >= 1.0) return vec4(0.0, 0.0, 0.0, 1.0);
 
     float h = uCamHeight;
@@ -188,6 +247,12 @@ bool isBad(vec4 v) {
 }
 
 void main() {
+    if (gl_LocalInvocationIndex == 0u) {
+        sharedAmbient = computeAmbient();
+    }
+    memoryBarrierShared();
+    barrier();
+
     ivec2 id = ivec2(gl_GlobalInvocationID.xy);
     ivec2 size = imageSize(uOut);
     if (any(greaterThanEqual(id, size))) return;
@@ -199,7 +264,7 @@ void main() {
     // Rays that hit the ground never reach the clouds.
     vec4 current = vec4(0.0, 0.0, 0.0, 1.0);
     if (raySphere(ro, rd, R_EARTH).x <= 0.0) {
-        current = renderClouds(ro, rd, ign(vec2(id), uFrame));
+        current = renderClouds(ro, rd, ign(vec2(id), uFrame), sharedAmbient);
     }
     if (isBad(current)) current = vec4(0.0, 0.0, 0.0, 1.0);
 

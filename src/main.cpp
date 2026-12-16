@@ -21,6 +21,7 @@ constexpr auto PROJECT_NAME = "Physically Based Sky Atmosphere and Cloud Renderi
 // Compute local sizes are 8x8 and 8x8x4
 constexpr int TRANS_W = 64, TRANS_H = 256; // (height, view zenith)
 constexpr int SCAT_X = 64, SCAT_Y = 128, SCAT_Z = 32; // (height, view zenith, sun zenith)
+constexpr int MS_LUT_SIZE = 32; // multi scattering (sun zenith, height)
 
 // Cloud tex sizes
 // Noise compute local size is 4x4x4 and 8x8
@@ -39,11 +40,14 @@ constexpr GLuint UNIT_SCATTERING_RAY = 5;
 constexpr GLuint UNIT_SCATTERING_MIE = 6;
 constexpr GLuint UNIT_CLOUD_HISTORY = 7;
 constexpr GLuint UNIT_CLOUD_RESULT = 8;
+constexpr GLuint UNIT_SCATTERING_MS = 9;
 
 struct AtmosphereLuts {
     GLuint transmittance = 0;
     GLuint scattering_ray = 0;
     GLuint scattering_mie = 0;
+    GLuint multi_scattering = 0;
+    GLuint scattering_ms = 0;
 };
 
 struct UniformLocations {
@@ -54,6 +58,8 @@ struct UniformLocations {
     GLint height = -1;
     GLint clouds_enabled = -1;
     GLint exposure = -1;
+    GLint sun_illuminance = -1;
+    GLint limb_darkening = -1;
 };
 
 struct CloudUniformLocations {
@@ -70,6 +76,11 @@ struct CloudUniformLocations {
     GLint cloud_sigma = -1;
     GLint cloud_steps = -1;
     GLint ambient_scale = -1;
+    GLint sun_illuminance = -1;
+    GLint ms_octaves = 1;
+    GLint ms_a = -1;
+    GLint ms_b = -1;
+    GLint ms_c = -1;
 };
 
 struct DebugUniformLocations {
@@ -91,9 +102,15 @@ struct Atmosphere {
 
 struct RenderSettings {
     float exposure = 0.6f;
+    float sun_illuminance = 17.0f;
+    float limb_darkening = 1.0f; // 0 = flat sun disk, 1 = measured solar limb darkening
     float cloud_sigma = 0.001f;
     int cloud_steps = 48;
     float ambient_scale = 0.5f;
+    int ms_octaves = 3;
+    float ms_a = 0.5f;
+    float ms_b = 0.5f;
+    float ms_c = 0.5f;
     float history_blend = 0.1f;
     float cloud_resolution_scale = 0.5f;
 
@@ -177,7 +194,8 @@ static void destroy_cloud_targets(CloudTargets &t) {
 }
 
 // Rebuilds both LUTs. Only needed at startup or when an atmosphere parameter / compute shader changes
-static void bake_luts(const Shader &transmittance_cs, const Shader &scattering_cs, const AtmosphereLuts &luts) {
+static void bake_luts(const Shader &transmittance_cs, const Shader &multiscatter_cs, const Shader &scattering_cs,
+                      const AtmosphereLuts &luts) {
     // Pass 1: transmittance
     transmittance_cs.use();
     glBindImageTexture(0, luts.transmittance, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA16F);
@@ -185,11 +203,19 @@ static void bake_luts(const Shader &transmittance_cs, const Shader &scattering_c
 
     glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT);
 
-    // Pass 2: scattering (samples the transmittance LUT on unit 0 inside scattering_lut.comp)
+    // Pass 2: isotropic multi scattering (samples transmittence lut on unit0)
+    multiscatter_cs.use();
+    glBindTextureUnit(0, luts.transmittance);
+    glBindImageTexture(0, luts.multi_scattering, 0, GL_FALSE, 0,GL_WRITE_ONLY, GL_RGBA16F);
+    glDispatchCompute((MS_LUT_SIZE + 7) / 8, (MS_LUT_SIZE + 7) / 8, 1);
+
+    // Pass 3: scattering (transmittence on unit0 multiple on unit1)
     scattering_cs.use();
     glBindTextureUnit(0, luts.transmittance);
+    glBindTextureUnit(1, luts.multi_scattering);
     glBindImageTexture(0, luts.scattering_ray, 0, GL_TRUE, 0, GL_WRITE_ONLY, GL_RGBA16F);
     glBindImageTexture(1, luts.scattering_mie, 0, GL_TRUE, 0, GL_WRITE_ONLY, GL_RGBA16F);
+    glBindImageTexture(2, luts.scattering_ms, 0, GL_TRUE, 0, GL_WRITE_ONLY, GL_RGBA16F);
     glDispatchCompute(SCAT_X / 8, SCAT_Y / 8, SCAT_Z / 4);
 
     glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT);
@@ -223,6 +249,8 @@ static AtmosphereLuts create_luts() {
     luts.transmittance = make_texture_2d(TRANS_W, TRANS_H, GL_RGBA16F, GL_CLAMP_TO_EDGE);
     luts.scattering_ray = make_texture_3d(SCAT_X, SCAT_Y, SCAT_Z, GL_RGBA16F, GL_CLAMP_TO_EDGE);
     luts.scattering_mie = make_texture_3d(SCAT_X, SCAT_Y, SCAT_Z, GL_RGBA16F, GL_CLAMP_TO_EDGE);
+    luts.multi_scattering = make_texture_2d(MS_LUT_SIZE, MS_LUT_SIZE, GL_RGBA16F, GL_CLAMP_TO_EDGE);
+    luts.scattering_ms = make_texture_3d(SCAT_X, SCAT_Y, SCAT_Z, GL_RGBA16F, GL_CLAMP_TO_EDGE);
 
     return luts;
 }
@@ -320,7 +348,18 @@ static bool build_ui(Atmosphere &atmosphere, RenderSettings &settings, int &mode
         ImGui::SliderAngle("Sun angle", &atmosphere.sun_angle, -60.0f, 240.0f);
         ImGui::SliderFloat("Camera height (m)", &atmosphere.camera_height, 1.0f, 20000.0f, "%.0f",
                            ImGuiSliderFlags_Logarithmic);
-        ImGui::SliderFloat("Exposure", &settings.exposure, 0.05f, 4.0f, "%.2f", ImGuiSliderFlags_Logarithmic);
+        ImGui::SliderFloat("Exposure", &settings.exposure, 0.000001f, 4.0f, "%.2e", ImGuiSliderFlags_Logarithmic);
+    }
+
+    if (ImGui::CollapsingHeader("Sun", ImGuiTreeNodeFlags_DefaultOpen)) {
+        ImGui::SliderFloat("Illuminance at zenith", &settings.sun_illuminance, 1.0f, 200000.0f, "%.0f",
+                           ImGuiSliderFlags_Logarithmic);
+        ImGui::SliderFloat("Limb darkening", &settings.limb_darkening, 0.0f, 2.0f);
+
+        if (ImGui::Button("Photometric units (120000 lux)")) {
+            settings.exposure *= settings.sun_illuminance / 120000.0f;
+            settings.sun_illuminance = 120000.0f;
+        }
     }
 
     if (ImGui::CollapsingHeader("Clouds##CloudSettings", ImGuiTreeNodeFlags_DefaultOpen)) {
@@ -328,6 +367,13 @@ static bool build_ui(Atmosphere &atmosphere, RenderSettings &settings, int &mode
                            ImGuiSliderFlags_Logarithmic);
         ImGui::SliderInt("March steps", &settings.cloud_steps, 8, 128);
         ImGui::SliderFloat("Ambient", &settings.ambient_scale, 0.0f, 2.0f);
+
+        ImGui::SeparatorText("Multiple scattering");
+        ImGui::SliderInt("Octaves", &settings.ms_octaves, 1, 4);
+        ImGui::SliderFloat("a (scattering)", &settings.ms_a, 0.0f, 1.0f);
+        ImGui::SliderFloat("b (extinction)", &settings.ms_b, 0.0f, 1.0f);
+        ImGui::SliderFloat("c (phase)", &settings.ms_c, 0.0f, 1.0f);
+        ImGui::TextDisabled("a is clamped to b so no octave scatters more than it extinguishes.");
     }
 
     if (ImGui::CollapsingHeader("Performance", ImGuiTreeNodeFlags_DefaultOpen)) {
@@ -370,6 +416,10 @@ static void init_atmos_shaders(ShaderManager &manager) {
                     .compute = SHADER_DIR "atmosphere/transmittance_lut.comp",
                 });
 
+    manager.add("multiscatter_lut", {
+                    .compute = SHADER_DIR "atmosphere/multiscatter_lut.comp",
+                });
+
     manager.add("scattering_lut", {
                     .compute = SHADER_DIR "atmosphere/scattering_lut.comp",
                 });
@@ -399,6 +449,8 @@ static UniformLocations get_uniform_locs(const GLuint program) {
         .height = glGetUniformLocation(program, "uCamHeight"),
         .clouds_enabled = glGetUniformLocation(program, "uCloudsEnabled"),
         .exposure = glGetUniformLocation(program, "uExposure"),
+        .sun_illuminance = glGetUniformLocation(program, "uSunZenithIlluminance"),
+        .limb_darkening = glGetUniformLocation(program, "uLimbDarkening"),
     };
 }
 
@@ -417,6 +469,11 @@ static CloudUniformLocations get_cloud_uniform_locs(const GLuint program) {
         .cloud_sigma = glGetUniformLocation(program, "uCloudSigma"),
         .cloud_steps = glGetUniformLocation(program, "uCloudSteps"),
         .ambient_scale = glGetUniformLocation(program, "uAmbientScale"),
+        .sun_illuminance = glGetUniformLocation(program, "uSunZenithIlluminance"),
+        .ms_octaves = glGetUniformLocation(program, "uMsOctaves"),
+        .ms_a = glGetUniformLocation(program, "uMsA"),
+        .ms_b = glGetUniformLocation(program, "uMsB"),
+        .ms_c = glGetUniformLocation(program, "uMsC"),
     };
 }
 
@@ -461,6 +518,7 @@ static void update_sun(GLFWwindow *window, Atmosphere &atmosphere, const float d
     }
 }
 
+// i forgot glm is here
 struct Vec3f {
     float x, y, z;
 };
@@ -492,6 +550,8 @@ static void update_uniforms(
     glUniform1f(loc.height, atmosphere.camera_height);
     glUniform1i(loc.clouds_enabled, atmosphere.clouds_enabled ? 1 : 0);
     glUniform1f(loc.exposure, settings.exposure);
+    glUniform1f(loc.sun_illuminance, settings.sun_illuminance);
+    glUniform1f(loc.limb_darkening, settings.limb_darkening);
 }
 
 static void update_debug_uniforms(
@@ -517,6 +577,7 @@ static void bind_atmosphere_luts(const AtmosphereLuts &luts) {
     glBindTextureUnit(UNIT_TRANSMITTANCE, luts.transmittance);
     glBindTextureUnit(UNIT_SCATTERING_RAY, luts.scattering_ray);
     glBindTextureUnit(UNIT_SCATTERING_MIE, luts.scattering_mie);
+    glBindTextureUnit(UNIT_SCATTERING_MS, luts.scattering_ms);
 }
 
 static void render_clouds(
@@ -552,6 +613,11 @@ static void render_clouds(
     glUniform1f(loc.cloud_sigma, settings.cloud_sigma);
     glUniform1i(loc.cloud_steps, settings.cloud_steps);
     glUniform1f(loc.ambient_scale, settings.ambient_scale);
+    glUniform1f(loc.sun_illuminance, settings.sun_illuminance);
+    glUniform1i(loc.ms_octaves, settings.ms_octaves);
+    glUniform1f(loc.ms_a, settings.ms_a);
+    glUniform1f(loc.ms_b, settings.ms_b);
+    glUniform1f(loc.ms_c, settings.ms_c);
 
     bind_atmosphere_luts(luts);
     bind_cloud_textures(clouds);
@@ -593,6 +659,8 @@ static void cleanup(GLFWwindow *window, const AtmosphereLuts &luts, const CloudT
     glDeleteTextures(1, &luts.transmittance);
     glDeleteTextures(1, &luts.scattering_ray);
     glDeleteTextures(1, &luts.scattering_mie);
+    glDeleteTextures(1, &luts.multi_scattering);
+    glDeleteTextures(1, &luts.scattering_ms);
 
     glDeleteTextures(1, &clouds.shape);
     glDeleteTextures(1, &clouds.erosion);
@@ -619,6 +687,7 @@ int main() {
 
     const Shader &shader = shader_manager.get("atmosphere");
     const Shader &transmittance_cs = shader_manager.get("transmittance_lut");
+    const Shader &multiscatter_cs = shader_manager.get("multiscatter_lut");
     const Shader &scattering_cs = shader_manager.get("scattering_lut");
 
     const Shader &debug_shader = shader_manager.get("noise_debug");
@@ -632,6 +701,7 @@ int main() {
 
     const std::array compute_shaders{
         &transmittance_cs,
+        &multiscatter_cs,
         &scattering_cs,
         &cloud_cs.shape,
         &cloud_cs.erosion,
@@ -652,9 +722,10 @@ int main() {
 
     // Create and bake atmosphere LUTs
     const AtmosphereLuts luts = create_luts();
-    bake_luts(transmittance_cs, scattering_cs, luts);
+    bake_luts(transmittance_cs, multiscatter_cs, scattering_cs, luts);
 
     GLuint baked_transmittance_id = transmittance_cs.id();
+    GLuint baked_multiscatter_id = multiscatter_cs.id();
     GLuint baked_scattering_id = scattering_cs.id();
 
     const CloudTextures clouds = create_clouds();
@@ -715,10 +786,12 @@ int main() {
         shader_manager.reload_all();
 
         if (transmittance_cs.id() != baked_transmittance_id ||
+            multiscatter_cs.id() != baked_multiscatter_id ||
             scattering_cs.id() != baked_scattering_id) {
-            bake_luts(transmittance_cs, scattering_cs, luts);
+            bake_luts(transmittance_cs, multiscatter_cs, scattering_cs, luts);
 
             baked_transmittance_id = transmittance_cs.id();
+            baked_multiscatter_id = multiscatter_cs.id();
             baked_scattering_id = scattering_cs.id();
 
             std::cout << "Re-baked atmosphere LUTs!" << std::endl;

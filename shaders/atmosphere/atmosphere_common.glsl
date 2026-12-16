@@ -100,3 +100,16 @@ void scatteringFromUvw(vec3 uvw, vec3 res, out float h, out float cosV, out floa
     float z = clamp((uvw.z * res.z - 0.5) / (res.z - 1.0), 0.0, 1.0);
     cosS = unitToCos(z);
 }
+
+const vec3 GROUND_ALBEDO = vec3(0.1, 0.2, 0.1);
+
+vec2 multiScatteringUv(float h, float cosS, vec2 res) {
+    vec2 n = vec2(clamp(cosS * 0.5 + 0.5, 0.0, 1.0), clamp(h / ATMOS_HEIGHT, 0.0, 1.0));
+    return (n * (res - 1.0) + 0.5) / res;
+}
+
+void multiScatteringFromUv(vec2 uv, vec2 res, out float h, out float cosS) {
+    vec2 n = clamp((uv * res - 0.5) / (res - 1.0), 0.0, 1.0);
+    cosS = n.x * 2.0 - 1.0;
+    h = n.y * ATMOS_HEIGHT;
+}

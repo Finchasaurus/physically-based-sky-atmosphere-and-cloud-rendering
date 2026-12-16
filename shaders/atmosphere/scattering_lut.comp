@@ -5,8 +5,10 @@ layout (local_size_x = 8, local_size_y = 8, local_size_z = 4) in;
 
 layout (rgba16f, binding = 0) uniform writeonly image3D uOutRay;
 layout (rgba16f, binding = 1) uniform writeonly image3D uOutMie;
+layout (rgba16f, binding = 2) uniform writeonly image3D uOutMs;
 
 layout (binding = 0) uniform sampler2D uTransmittanceLut;
+layout (binding = 1) uniform sampler2D uMultiScatteringLut;
 
 const int STEPS = 64;
 
@@ -41,6 +43,7 @@ void main() {
     float ds = tEnd / float(STEPS);
     vec3 Lray = vec3(0.0);
     vec3 Lmie = vec3(0.0);
+    vec3 Lms = vec3(0.0);
     vec3 T = vec3(1.0);
 
     for (int i = 0; i < STEPS; ++i) {
@@ -56,9 +59,16 @@ void main() {
         vec3 sMie = vec3(scatMie) * sunT;
         Lray += T * (sRay - sRay * stepT) * invT;
         Lmie += T * (sMie - sMie * stepT) * invT;
+
+        float rq = length(q);
+        vec2 msUv = multiScatteringUv(rq - R_EARTH, dot(q / rq, s), vec2(textureSize(uMultiScatteringLut, 0)));
+        vec3 sMs = textureLod(uMultiScatteringLut, msUv, 0.0).rgb * (scatRay + vec3(scatMie));
+        Lms += T * (sMs - sMs * stepT) * invT;
+
         T *= stepT;
     }
 
     imageStore(uOutRay, id, vec4(Lray, 1.0));
     imageStore(uOutMie, id, vec4(Lmie, 1.0));
+    imageStore(uOutMs, id, vec4(Lms, 1.0));
 }
